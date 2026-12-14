@@ -167,7 +167,7 @@ Most failures inside a resource, such as a bad IIS property name or a failed sha
    cd C:\WinDSC
    .\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.resolved.json -Verbose
    ```
-   To set an app pool identity, also pass `-SvcAccount 'DOMAIN\svc-app' -SvcAccountPwd '<password>'` (see [8.1](#81-application-pool-service-account)).
+   To set an app pool identity, also set `$env:WINDSC_SVC_ACCOUNT_PWD` and pass `-SvcAccount 'DOMAIN\svc-app'` (see [8.1](#81-application-pool-service-account)).
 7. Delete `MachineConfiguration.resolved.json` and the `Certificates` folder afterwards. They contain secrets.
 
 ---
@@ -447,7 +447,7 @@ Private keys are imported as **exportable** and persisted to the machine key sto
 ```
 
 - Every `#{Name}#` in the file (or in every file under a folder, recursively) is replaced. The value is looked up first in `-Values`, then in an environment variable called `Name`.
-- Tokens without a value are left in place with a warning. The script does **not** fail. Search the output for `Missing Value for Token`.
+- By default, tokens without a value are left in place with a warning (`Missing Value for Token`). With **`-FailOnMissing`**, the script exits with code 1 and writes **no** files if any token is missing. The pipeline uses `-FailOnMissing`, and you should too.
 - The file is **overwritten in place** and saved as UTF-8 with a BOM. Run it against a copy when working manually.
 - Values are inserted **as raw text and are not JSON-escaped**. A value containing `\` or `"` will produce invalid JSON or a different string. Keep values JSON-safe, or put a JSON escape in the template around the token, as the sample does with `"#{SvcAccountDomain}#\\#{SvcAccountName}#"`.
 
@@ -466,11 +466,15 @@ Tokens used by the sample configuration:
 
 ### 8.1 Application pool service account
 
-The orchestrator takes one service account per run:
+The orchestrator takes one service account per run. Pass the account name as a parameter and the password in the `WINDSC_SVC_ACCOUNT_PWD` environment variable:
 
 ```powershell
-.\Apply-DesiredStateConfiguration.ps1 -SvcAccount 'DOMAIN\svc-app' -SvcAccountPwd '<password>'
+$env:WINDSC_SVC_ACCOUNT_PWD = Read-Host 'Service account password'
+.\Apply-DesiredStateConfiguration.ps1 -SvcAccount 'DOMAIN\svc-app'
+Remove-Item Env:\WINDSC_SVC_ACCOUNT_PWD
 ```
+
+The `-SvcAccountPwd` parameter still works and overrides the environment variable. Avoid it, though: a password on the command line is visible to other processes and to command-line auditing.
 
 An app pool is given that identity (`SpecificUser`) only when its `IdentityName` exactly equals `-SvcAccount`. Pools without a matching `IdentityName` keep their current identity, which is `ApplicationPoolIdentity` for new pools. To use several different service accounts, run the orchestrator once per account, or extend the script (see the review document).
 
@@ -513,8 +517,9 @@ Remove-Item Env:\TheApp_Dev
 | 1. Download artifact | Into `$(Pipeline.Workspace)/$(Build.DefinitionName)`. |
 | 2. Download secure files | For each certificate in this machine's block, looks up `SecureFile` in the project's Secure Files library through the REST API (using `System.AccessToken`) and saves it to `Certificates\`. |
 | 3. Replace tokens | Runs `Convert-Tokens.ps1` on the JSON. Values come from pipeline variables mapped to environment variables. |
-| 4. Apply | Runs the orchestrator with `-SvcAccount "$(SvcAccountDomain)\$(SvcAccountName)" -SvcAccountPwd "$(SvcAccountPwd)"`. |
-| 5. Clean up | Always deletes `Certificates\`. |
+| 3. Replace tokens (detail) | Uses `-FailOnMissing`, so a secret that is not mapped stops the deployment instead of being applied as literal `#{…}#` text. |
+| 4. Apply | Runs the orchestrator with `-SvcAccount "$(SvcAccountDomain)\$(SvcAccountName)"`. The password and the certificate passwords are passed through the step's `env:` block, not on the command line. |
+| 5. Clean up | Always deletes `Certificates\` and the token-resolved `MachineConfiguration.json`. |
 
 ### 9.2 Parameters
 
@@ -545,8 +550,8 @@ Remove-Item Env:\TheApp_Dev
 
 Azure DevOps exposes **non-secret** variables to scripts as environment variables automatically. **Secret** variables are exposed only when they are mapped explicitly under the step's `env:` block. In practice:
 
-- Every secret token used in the JSON must be added to the `env:` block of the *Replace JSON configuration pipeline tokens* step. As committed, only the two `SubstMachineKey*` tokens are mapped.
-- Every secret certificate password must be added to the `env:` block of the *Apply Desired State Configuration* step, under the name used in `PasswordKey`.
+- Every secret token used in the JSON must be added to the `env:` block of the *Replace JSON configuration pipeline tokens* step. The four machine-key tokens from the sample are mapped already. If you forget one, the step fails and lists the missing token names.
+- Every secret certificate password must be added to the `env:` block of the *Apply Desired State Configuration* step, under the name used in `PasswordKey`. The sample's `TheApp_Dev` is mapped as an example. Replace it with your own names. If a mapped variable is not defined, the agent passes the literal text `$(Name)`, and the certificate import fails with a password error.
 
 ### 9.5 Running
 
@@ -657,7 +662,7 @@ The scripts write to the console. Use `-Verbose` for per-resource detail, and `S
 | App pool identity not applied | `IdentityName` does not exactly match `-SvcAccount`, or `-SvcAccount` was not passed. |
 | `Certificate file not found` / `Cannot find path …\Certificates\…` | The PFX is not in `.\Certificates`, or the working directory is wrong. |
 | `Failed to resolve password variable` | The environment variable named by `PasswordKey` is not set in the process (see [9.4](#94-secret-variables-and-environment-mapping)). |
-| App pool fails to start with a logon failure after a pipeline run | The password reached the script altered: `-SvcAccountPwd` contains `$`, `` ` `` or `"`, which PowerShell interprets on the command line. |
+| App pool fails to start with a logon failure | Wrong password. If you pass `-SvcAccountPwd` on the command line, `$`, `` ` `` or `"` in it are interpreted by PowerShell. Use `WINDSC_SVC_ACCOUNT_PWD` instead. |
 | Feature installed but not working | A reboot is pending. Check `Get-WindowsFeature` and restart. |
 
 ### 12.3 Testing a configuration safely
@@ -669,10 +674,6 @@ There is no `-WhatIf` mode. Test new configurations on a disposable VM or a snap
 ## 13. Known limitations
 
 These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md` for details and suggested fixes.
-
-**Blocking**
-
-- Pipeline YAML: `Convert-Tokens.ps1` is not copied into the artifact; the `workingDirectory` variable uses invalid list syntax; `conditions:` should be `condition:`; and certificate passwords are never made available to the apply step.
 
 **Functional**
 
@@ -688,8 +689,8 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 ## 14. Security considerations
 
 - **Run with the least exposure you can:** the scripts need local Administrator rights. Restrict who can edit the configuration repository and who can queue the pipeline, because a configuration change is effectively administrator code execution on every target server.
-- **Secrets on disk:** the token-resolved `MachineConfiguration.json` (machine keys, passwords) stays in the agent's work folder after a pipeline run. Delete it in the clean-up step, or restrict the folder's ACL.
-- **Secrets in process lists:** the service account password is passed on the command line, where other processes and command-line auditing can see it.
+- **Secrets on disk:** the pipeline's clean-up step deletes the token-resolved `MachineConfiguration.json` and the PFX files. If you run WinDSC by other means, do the same (see the wrapper in [10.3](#103-alternative-without-azure-devops)).
+- **Secrets on the command line:** pass the service account password with `WINDSC_SVC_ACCOUNT_PWD`, not `-SvcAccountPwd`.
 - **Exportable private keys:** certificates are imported with the `Exportable` flag. Remove it unless you need to export keys.
 - **SMB defaults:** new shares grant `Everyone: Read` unless you revoke it.
 - **Destructive operations:** `Absent` directories are deleted recursively without any safety check, and disabled features are removed from disk with `-Remove`. Protect these through code review.

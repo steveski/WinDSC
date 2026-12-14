@@ -43,6 +43,7 @@ stages:
           New-Item -ItemType Directory -Path '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/Apply-DesiredStateConfiguration.ps1' -Destination '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/Ensure-*.ps1' -Destination '${{ parameters.publishPath }}' -Force
+          Copy-Item -Path '$(Build.SourcesDirectory)/Convert-Tokens.ps1' -Destination '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/MachineConfiguration.json' -Destination '${{ parameters.publishPath }}' -Recurse -Force
   
     - task: PublishPipelineArtifact@2
@@ -56,13 +57,13 @@ stages:
   variables:
     - group: ServiceAccounts${{ parameters.environment }}${{ parameters.serverGroup }}
     - group: AbsentCertificate
-    - workingDirectory: '$(Pipeline.Workspace)/$(Build.DefinitionName)'
+    - name: workingDirectory
+      value: '$(Pipeline.Workspace)/$(Build.DefinitionName)'
   jobs:
   - deployment: Deploy_${{ parameters.environment }}_${{ parameters.serverGroup }}
     workspace:
       clean: all
     displayName: 'Deploy ${{ parameters.environment }}-${{ parameters.serverGroup }}'
-    conditions: succeeded()
     environment:
       name: '${{ parameters.environment }}-${{ parameters.serverGroup }}'
       resourceType: VirtualMachine
@@ -111,31 +112,32 @@ stages:
                 foreach ($block in $configData) {
                     if ($block.TargetMachineNames -contains $currentMachine -and $block.Certificates) {
                         foreach ($cert in $block.Certificates) {
+                            # Certificates being removed (Ensure = Absent) have nothing to download.
+                            if ($cert.Ensure -eq 'Absent' -or -not $cert.SecureFile) {
+                                continue
+                            }
+
                             $secureFile = $cert.SecureFile
                             Write-Host "Resolving Secure File ID for '$secureFile'..." -ForegroundColor Cyan
-                            
-                            $lookupUrl = "$orgUrl$projectId/_apis/distributedtask/securefiles?api-version=5.0-preview.1&namePattern=$secureFile"
+
+                            $lookupUrl = "$orgUrl$projectId/_apis/distributedtask/securefiles?api-version=5.0-preview.1&namePattern=$([uri]::EscapeDataString($secureFile))"
                             $lookupResponse = Invoke-RestMethod -Uri $lookupUrl -Headers $headers -Method Get
-                            
-                            if ($lookupResponse.count -eq 0) {
+
+                            # namePattern is a pattern, so insist on an exact name match.
+                            $match = @($lookupResponse.value | Where-Object { $_.name -eq $secureFile })
+                            if ($match.Count -eq 0) {
                                 Write-Error "Secure File '$secureFile' not found in Azure DevOps project."
                             }
-                            
-                            $fileId = $lookupResponse.value[0].id
-                            
+
+                            $fileId = $match[0].id
+
                             Write-Host "Downloading Secure File content to $certsDir..."
                             $downloadUrl = "$orgUrl$projectId/_apis/distributedtask/securefiles/$fileId`?api-version=5.0-preview.1&download=true"
                             $targetPath = Join-Path $certsDir $secureFile
                             Invoke-RestMethod -Uri $downloadUrl -Headers $headers -Method Get -OutFile $targetPath
                             Write-Host "Successfully downloaded to $targetPath" -ForegroundColor Green
-                            
-                            # Dynamically inject the specific certificate password as an environment variable 
-                            # for the downstream script downstream commands to inherit securely.
-                            $passKey = $cert.PasswordKey
-                            if ($passKey) {
-                                Write-Host "Injecting mapped Pipeline Password Secret '$passKey' into downstream environment..." -ForegroundColor Yellow
-                                Write-Host "##vso[task.setvariable variable=$passKey;issecret=true]`$($passKey)"
-                            }
+                            # The certificate password (PasswordKey) is mapped into the
+                            # 'Apply Desired State Configuration' step's env: block below.
                         }
                     }
                 }
@@ -147,10 +149,15 @@ stages:
             inputs:
               targetType: 'filePath'
               filePath: '$(workingDirectory)/Convert-Tokens.ps1'
-              arguments: '-TargetPath "$(workingDirectory)/MachineConfiguration.json"'
+              arguments: '-TargetPath "$(workingDirectory)/MachineConfiguration.json" -FailOnMissing'
+            # Secret variables are NOT exposed to scripts automatically: every secret
+            # token used in MachineConfiguration.json must be mapped here.
+            # Non-secret variables are available as environment variables without mapping.
             env:
               SubstMachineKeyValidationKey: $(SubstMachineKeyValidationKey)
               SubstMachineKeyDecryptionKey: $(SubstMachineKeyDecryptionKey)
+              SubstGlobalMachineKeyValidationKey: $(SubstGlobalMachineKeyValidationKey)
+              SubstGlobalMachineKeyDecryptionKey: $(SubstGlobalMachineKeyDecryptionKey)
 
           - task: PowerShell@2
             displayName: 'Apply Desired State Configuration'
@@ -161,18 +168,26 @@ stages:
               arguments: >
                 -ConfigurationPath "$(workingDirectory)/MachineConfiguration.json"
                 -SvcAccount "$(SvcAccountDomain)\$(SvcAccountName)"
-                -SvcAccountPwd "$(SvcAccountPwd)"
+            # Secrets are passed through the environment, never on the command line.
+            env:
+              WINDSC_SVC_ACCOUNT_PWD: $(SvcAccountPwd)
+              # One entry per certificate: the name is the certificate's PasswordKey
+              # in MachineConfiguration.json, the value is the secret pipeline variable.
+              TheApp_Dev: $(TheApp_Dev)
 
           - task: PowerShell@2
-            displayName: 'Clean up Certificates Folder'
+            displayName: 'Clean up certificates and resolved configuration'
             condition: always()
             inputs:
               targetType: 'inline'
               workingDirectory: '$(workingDirectory)'
               script: |
-                $certsDir = "Certificates"
-                if (Test-Path $certsDir) {
-                    Write-Host "Cleaning up local Certificates download folder securely..." -ForegroundColor Cyan
-                    Remove-Item -Path $certsDir -Recurse -Force
-                    Write-Host "Cleanup complete." -ForegroundColor Green
+                # Certificates\ holds PFX files; the token-resolved configuration holds
+                # machine keys and passwords. Neither should stay on the server.
+                foreach ($path in @("Certificates", "MachineConfiguration.json")) {
+                    if (Test-Path $path) {
+                        Write-Host "Removing $path..." -ForegroundColor Cyan
+                        Remove-Item -Path $path -Recurse -Force
+                    }
                 }
+                Write-Host "Cleanup complete." -ForegroundColor Green

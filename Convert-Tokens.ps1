@@ -19,8 +19,15 @@
 .PARAMETER Values
     Optional. A Hashtable of explicit Keys/Values to replace. If not provided, it auto-reads from $Env: variables.
 
+.PARAMETER FailOnMissing
+    Fail (exit code 1) if any token has no value, and write no files at all.
+    Without it, unresolved tokens are left in place with a warning.
+
 .EXAMPLE
     .\Convert-Tokens.ps1 -TargetPath ".\MachineConfiguration.json"
+
+.EXAMPLE
+    .\Convert-Tokens.ps1 -TargetPath ".\MachineConfiguration.json" -FailOnMissing
 #>
 
 [CmdletBinding()]
@@ -35,7 +42,10 @@ param (
     [string]$TokenSuffix = "}#",
 
     [Parameter(Mandatory=$false)]
-    [hashtable]$Values
+    [hashtable]$Values,
+
+    [Parameter(Mandatory=$false)]
+    [switch]$FailOnMissing
 )
 
 # Expand the path
@@ -54,6 +64,11 @@ $rgxSuffix = [regex]::Escape($TokenSuffix)
 $pattern = "$rgxPrefix(.*?)$rgxSuffix"
 
 Write-Verbose "Scanning $($filesToScan.Count) files for token pattern: $pattern"
+
+# Files are written only after every file has been processed, so that
+# -FailOnMissing can abort without leaving some files half-replaced.
+$pendingWrites = @()
+$missingTokens = @()
 
 foreach ($file in $filesToScan) {
     $content = Get-Content $file.FullName -Raw
@@ -86,13 +101,24 @@ foreach ($file in $filesToScan) {
                 $replacedCount++
             } else {
                 Write-Warning "  -> Missing Value for Token: $tokenName ! (Left unresolved)"
+                $missingTokens += "$($file.Name): $tokenName"
             }
         }
 
         if ($replacedCount -gt 0) {
-            # Save the file back with UTF8 encoding
-            $content | Set-Content $file.FullName -Encoding UTF8
-            Write-Host "Saved changes to $($file.Name)" -ForegroundColor DarkGreen
+            $pendingWrites += [pscustomobject]@{ File = $file; Content = $content }
         }
     }
+}
+
+$missingTokens = @($missingTokens | Select-Object -Unique)
+if ($FailOnMissing -and $missingTokens.Count -gt 0) {
+    Write-Error ("{0} token(s) have no value; no files were changed:`n  {1}" -f $missingTokens.Count, ($missingTokens -join "`n  ")) -ErrorAction Continue
+    exit 1
+}
+
+foreach ($write in $pendingWrites) {
+    # Save the file back with UTF8 encoding
+    $write.Content | Set-Content $write.File.FullName -Encoding UTF8
+    Write-Host "Saved changes to $($write.File.Name)" -ForegroundColor DarkGreen
 }

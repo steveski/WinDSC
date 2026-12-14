@@ -10,19 +10,31 @@
 .PARAMETER ConfigurationPath
     Path to the JSON configuration file. Defaults to '.\MachineConfiguration.json'.
 
+.PARAMETER SvcAccount
+    Service account (DOMAIN\user) applied to app pools whose IdentityName matches it.
+
+.PARAMETER SvcAccountPwd
+    Password for SvcAccount. Prefer the WINDSC_SVC_ACCOUNT_PWD environment variable instead:
+    a password passed on the command line is visible to other processes and to
+    command-line auditing. The parameter, when given, takes precedence.
+
 .PARAMETER Help
     Displays usage information.
 
 .EXAMPLE
-    .\Apply-IISConfiguration.ps1 -ConfigurationPath ".\MyConfig.json"
+    .\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath ".\MyConfig.json"
+
+.EXAMPLE
+    $env:WINDSC_SVC_ACCOUNT_PWD = '<password>'
+    .\Apply-DesiredStateConfiguration.ps1 -SvcAccount 'DOMAIN\svc-app'
 #>
 [CmdletBinding()]
 param (
     [string]$ConfigurationPath = ".\MachineConfiguration.json",
-    
+
     [Parameter(Mandatory = $false)]
     [string]$SvcAccount,
-    
+
     [Parameter(Mandatory = $false)]
     [string]$SvcAccountPwd,
 
@@ -31,20 +43,28 @@ param (
 )
 
 function Show-Usage {
-    Write-Host "Usage: .\Apply-IISConfiguration.ps1 [-ConfigurationPath <path>] [-Help]"
+    Write-Host "Usage: .\Apply-DesiredStateConfiguration.ps1 [-ConfigurationPath <path>] [-SvcAccount <DOMAIN\user>] [-Help]"
     Write-Host ""
     Write-Host "Parameters:"
     Write-Host "  -ConfigurationPath  Path to the JSON configuration file. Default: .\MachineConfiguration.json"
+    Write-Host "  -SvcAccount         Service account for app pools whose IdentityName matches."
+    Write-Host "                      Its password is read from `$env:WINDSC_SVC_ACCOUNT_PWD."
     Write-Host "  -Help               Show this usage message."
     Write-Host ""
     Write-Host "Examples:"
-    Write-Host "  .\Apply-IISConfiguration.ps1"
-    Write-Host "  .\Apply-IISConfiguration.ps1 -ConfigurationPath .\Config\Prod.json"
+    Write-Host "  .\Apply-DesiredStateConfiguration.ps1"
+    Write-Host "  .\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath .\Config\Prod.json"
 }
 
 if ($Help) {
     Show-Usage
     exit
+}
+
+# Read the service account password from the environment so it never has to
+# appear on a command line. An explicit -SvcAccountPwd still wins, for compatibility.
+if (-not $PSBoundParameters.ContainsKey('SvcAccountPwd') -and $env:WINDSC_SVC_ACCOUNT_PWD) {
+    $SvcAccountPwd = $env:WINDSC_SVC_ACCOUNT_PWD
 }
 
 $ErrorActionPreference = "Stop"
