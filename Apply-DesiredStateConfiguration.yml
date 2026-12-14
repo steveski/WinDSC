@@ -35,6 +35,39 @@ stages:
     displayName: 'Generate Artifacts'
 
     steps:
+    # --- Tests: PSScriptAnalyzer + Pester. A failure stops the build, so nothing is deployed. ---
+    # The tools are downloaded into the agent's temp folder rather than installed.
+    # Agents without internet access: pre-install Pester 5.x and PSScriptAnalyzer on the
+    # agent (or an internal feed) and remove this step and the -ModulePath argument below.
+    - task: PowerShell@2
+      displayName: 'Get test tools (Pester 5, PSScriptAnalyzer)'
+      inputs:
+        targetType: 'inline'
+        script: |
+          $ErrorActionPreference = 'Stop'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+          $modulePath = Join-Path '$(Agent.TempDirectory)' 'PSModules'
+          New-Item -ItemType Directory -Path $modulePath -Force | Out-Null
+          Save-Module -Name Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Path $modulePath -Repository PSGallery -Force
+          Save-Module -Name PSScriptAnalyzer -Path $modulePath -Repository PSGallery -Force
+
+    - task: PowerShell@2
+      displayName: 'Run tests'
+      inputs:
+        targetType: 'filePath'
+        filePath: '$(Build.SourcesDirectory)/tests/Invoke-Tests.ps1'
+        arguments: '-ModulePath "$(Agent.TempDirectory)/PSModules" -CI'
+        workingDirectory: '$(Build.SourcesDirectory)'
+
+    - task: PublishTestResults@2
+      displayName: 'Publish test results'
+      condition: succeededOrFailed()
+      inputs:
+        testResultsFormat: 'NUnit'
+        testResultsFiles: '$(Build.SourcesDirectory)/TestResults/*.xml'
+        testRunTitle: 'WinDSC tests'
+        failTaskOnFailedTests: true
+
     - task: PowerShell@2
       displayName: 'Package scripts and configs'
       inputs:

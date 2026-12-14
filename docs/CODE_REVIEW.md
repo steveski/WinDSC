@@ -33,6 +33,7 @@ Severity: **Critical**: broken or unsafe now · **High**: wrong result or signif
 | B14 | `Ensure-Hosts.ps1:86` | ✅ **Fixed.** For `Present` without `IpAddress` where the host already exists, `$lineIp -ne $null` is true, so the line is rewritten **without an IP** (`\tsite1.local`), which corrupts the hosts file. | Check that `IpAddress` exists (and is a valid IP) before processing. |
 | B15 | `Ensure-AppPool.ps1:115-121` | ✅ **Fixed.** Configuration-path keys split only at the last `.`, and `[@name='pool']` is attached to the *last* path element. `…/add/processModel.idleTimeout` becomes `processModel[@name='Pool']`, which matches nothing. The site version was fixed in `46752c3`, but this one was not. | Use the same split logic as `Ensure-Website.ps1`, and put the predicate on the `add` element. |
 | B27 | `Ensure-Directory.ps1:47` | ✅ **Fixed.** **(verified)** `Get-Item` without `-Force` cannot see hidden items. Once a folder was set to `Hidden: true`, every later run failed with *Could not find item*, which ended the run. Found while testing the B12 fix. | Use `Get-Item -Force`. |
+| B28 | `Ensure-Hosts.ps1:39` | ✅ **Fixed.** **(verified)** A `Hosts` list with exactly **one** entry was silently ignored. Assigning the `if/else` result unrolled the one-element array into a single `PSCustomObject`, which has no `.Count` in Windows PowerShell 5.1, so `$hostsArray.Count -gt 0` was false. Found by the new Pester tests. | `$hostsArray = @($Config.Hosts …)`. |
 
 ### Medium
 
@@ -40,8 +41,8 @@ Severity: **Critical**: broken or unsafe now · **High**: wrong result or signif
 |---|---|---|
 | B16 | All scripts | Helpers are called as `.\Ensure-*.ps1`, and certificates are read from `.\Certificates`. Running the script from any other folder fails. Use `& (Join-Path $PSScriptRoot 'Ensure-…ps1')`. |
 | B17 | `Apply-DesiredStateConfiguration.ps1` | Exit status does not reflect the result. Per-resource failures are warnings, so the pipeline step is green even when nothing was applied. Some failures end the run (B9–B11, time zone, event log), while near-identical ones only warn. Error handling is inconsistent. |
-| B18 | `Ensure-Website.ps1:189-219` | Binding reconciliation does the comparison work, but the removal is commented out, so the loop is dead code. Readme claims that extra bindings are removed. |
-| B19 | `Ensure-Website.ps1:100, 102` | `Set-MachineKeys` logs `$appName`, which is undefined at site level. It also passes the `IIS:\Sites\…` provider path as `-PSPath` without `-Location`, so the target is ambiguous. `MachineKeys` is undocumented and overlaps with `AdvancedSettings`. |
+| B18 | `Ensure-Website.ps1:189-219` | Binding reconciliation does the comparison work, but removal is not enabled. Readme claims that extra bindings are removed. *Partly addressed:* bindings that are not in the configuration are now reported with `-Verbose`, but still not removed. |
+| B19 | `Ensure-Website.ps1:100, 102` | *Partly fixed:* the function (now `Set-MachineKeyProperty`) logs the site path instead of the undefined `$appName`. Still open: it passes the `IIS:\Sites\…` provider path as `-PSPath` without `-Location`, so the target is ambiguous. `MachineKeys` is undocumented and overlaps with `AdvancedSettings`. |
 | B20 | `Ensure-Directory.ps1:131-142` | `AddAccessRule` + `Set-Acl` run on every apply, so `$aclChanged` is always true. `Set-Acl` also re-writes the owner and can fail with *"The security identifier is not allowed to be the owner"*. Compare the existing rules first, and write with `(Get-Item $path).SetAccessControl($acl)` only when something actually changed. |
 | B21 | `Ensure-AppPool.ps1:137-141` | The identity and password are rewritten on **every** run, even when nothing changed. A configuration change to `processModel` can recycle the pool. Only one service account is supported per run. |
 | B22 | `Ensure-Website.ps1:56` | Global settings are written to `MACHINE/WEBROOT`, which is the root `web.config` for the **bitness of the running PowerShell** only (Framework64). Pools with `enable32BitAppOnWin64` read `Framework\v4.0.30319\Config\web.config` and do not get the machine key. |
@@ -53,7 +54,7 @@ Severity: **Critical**: broken or unsafe now · **High**: wrong result or signif
 ### Low
 
 - `Readme.md` and the orchestrator's help text name the old `Apply-IISConfiguration.ps1`. `Ensure-AppPool.ps1` refers to a `AdvancancedSettings` typo that is not handled. The variable name `buildDefinitionNmaeToDeploy` is misspelled.
-- `Ensure-Certs.ps1`: `$store.Close()` is not in `finally`, so a handle can leak on error. There are 15 lines of commented-out dead code. The script has no comment-based help.
+- `Ensure-Certs.ps1` has no comment-based help. (The missing `finally` and the commented-out dead code were fixed with B10.)
 - `Ensure-Server-Features.ps1` does not report or handle `RestartNeeded`.
 - `IIS:\…` paths use `-Path`, not `-LiteralPath`, so site or pool names containing `[` `]` break.
 - `.gitignore` is the Visual Studio template. It does not exclude `*.pfx`, `Certificates/` or `*.resolved.json`.
@@ -113,6 +114,8 @@ Support `"Purge": true` or `"Exact": true` on a folder's `Permissions`, so expli
 Collect `RestartNeeded` from feature changes, report it, and optionally reboot (`-AllowReboot`) or set a pipeline variable. Reorder: Features → Certificates → App pools → Directories → Sites → the rest. Alternatively, build a small dependency graph.
 
 ### I8. Testing and CI
+✅ **Done** (except the integration tests): `tests\` holds a Pester 5 suite of 80 tests plus PSScriptAnalyzer checks, run by `tests\Invoke-Tests.ps1` and by the build stage of the pipeline. It found B28 on its first run. Reintroducing B1 or B12 makes the suite fail.
+
 - **PSScriptAnalyzer** in the build stage. It would have caught B1 at once.
 - **Pester** unit tests with mocked `WebAdministration` and `SmbShare` cmdlets for key parsing, binding diffing and hosts-file rewriting. Pure-function tests need no IIS.
 - Integration tests on a disposable Windows Server agent: apply the sample configuration twice, and assert *zero changes* on the second run (an idempotency test).
@@ -140,5 +143,5 @@ Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add
 1. ~~**V1, B1**~~ — done.
 2. ~~**B2–B6, B13, V2, V3**~~ — done.
 3. ~~**B7–B12, B14, B15** (and B27)~~ — done.
-4. **I8 (ScriptAnalyzer + Pester)** — stop regressions.
+4. ~~**I8 (ScriptAnalyzer + Pester)**~~ — done (integration tests still to do).
 5. **I1, I3, I4, I5** — feature work.

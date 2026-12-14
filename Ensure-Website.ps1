@@ -75,7 +75,7 @@ $siteName = $Config.SiteName
 Write-Verbose "Ensuring Website: $siteName"
 
 
-function Set-MachineKeys {
+function Set-MachineKeyProperty {
     param (
         [string]$SitePath,
         [object]$MachineKeyConfig
@@ -87,7 +87,7 @@ function Set-MachineKeys {
             $name = $entry.Property
             $propValue = $entry.Value
 
-            Write-Verbose "Setting MachineKey property '$name' in section '$filter' for '$siteName'"
+            Write-Verbose "Setting MachineKey property '$name' in section '$filter' for '$SitePath'"
             try {
                 # Note: MachineKey settings usually need to be applied at the site/app level 
                 # using the -Location parameter to update the web.config
@@ -97,9 +97,9 @@ function Set-MachineKeys {
                     -Value $propValue `
                     -ErrorAction Stop
 
-                Write-Host "Set MachineKey $name on $appName successfully" -ForegroundColor Green
+                Write-Host "Set MachineKey $name on $SitePath successfully" -ForegroundColor Green
             } catch {
-                Write-Warning "Failed to set MachineKey '$name' on '$appName'. Error: $_"
+                Write-Warning "Failed to set MachineKey '$name' on '$SitePath'. Error: $_"
             }
         }
     }
@@ -232,11 +232,11 @@ if ($existingBindings) {
             }
         }
 
-        # If it wasn't in the config, remove it
-        # if (-not $found) {
-        #     Write-Host ("Removing unspecified Binding: {0} {1}:{2}" -f $exProtocol, $exHostHeader, $exPort)
-        #     Remove-WebBinding -Name $siteName -Protocol $exProtocol -Port $exPort -HostHeader $exHostHeader
-        # }
+        # Bindings that are not in the configuration are reported but NOT removed
+        # (removal is not enabled; see docs/CODE_REVIEW.md B18 / I5).
+        if (-not $found) {
+            Write-Verbose ("Binding {0} {1}:{2} on '{3}' is not in the configuration; leaving it in place." -f $exProtocol, $exHostHeader, $exPort, $siteName)
+        }
     }
 }
 
@@ -320,7 +320,7 @@ if ($Config.MachineKeys) {
     # Ensure it's treated as a list/array
     $machineKeyList = if ($Config.MachineKeys -is [array]) { $Config.MachineKeys } else { @($Config.MachineKeys) }
 
-    Set-MachineKeys -SitePath "IIS:\Sites\$siteName" -MachineKeyConfig $machineKeyList
+    Set-MachineKeyProperty -SitePath "IIS:\Sites\$siteName" -MachineKeyConfig $machineKeyList
 
 }
 
@@ -415,7 +415,7 @@ if ($Config.WebApps) {
             # Ensure it's treated as a list/array
             $appMachineKeyList = if ($appConfig.MachineKeys -is [array]) { $appConfig.MachineKeys } else { @($appConfig.MachineKeys) }
 
-            Set-MachineKeys -SitePath "$fullPath" -MachineKeyConfig $appMachineKeyList
+            Set-MachineKeyProperty -SitePath "$fullPath" -MachineKeyConfig $appMachineKeyList
 
         }
         

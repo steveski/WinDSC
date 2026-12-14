@@ -82,6 +82,8 @@ Despite the name, WinDSC does **not** use the PowerShell Desired State Configura
 | `Export-IISConfiguration.ps1` | Reads an existing IIS site, its applications and its pools, and writes them out as text or as JSON in roughly the WinDSC schema. |
 | `Apply-DesiredStateConfiguration.yml` | Azure DevOps YAML pipeline that packages the scripts, deploys them to an environment of registered VMs, downloads certificates, substitutes tokens and runs the orchestrator. |
 | `MachineConfiguration.json` | Sample configuration covering every resource type. |
+| `tests\` | Automated tests (Pester 5) and the runner `tests\Invoke-Tests.ps1`. See [12.4](#124-running-the-automated-tests). |
+| `PSScriptAnalyzerSettings.psd1` | Static-analysis rules the scripts must pass. |
 
 > **Note:** `Readme.md` and the script's own help text refer to `Apply-IISConfiguration.ps1`. That is the script's former name. The current entry point is `Apply-DesiredStateConfiguration.ps1`.
 
@@ -512,7 +514,8 @@ Remove-Item Env:\TheApp_Dev
 
 | Stage / step | Action |
 |---|---|
-| **DeployArtifacts → Generate** | Copies the scripts and `MachineConfiguration.json` into a folder and publishes them as the pipeline artifact `Server DSC Scripts`. It publishes only on `refs/heads/main`. |
+| **DeployArtifacts → Generate: tests** | Downloads Pester 5 and PSScriptAnalyzer into the agent's temp folder, runs `tests\Invoke-Tests.ps1`, and publishes the results to the run's *Tests* tab. Any failure stops the build, so nothing is deployed. |
+| **DeployArtifacts → Generate: package** | Copies the scripts and `MachineConfiguration.json` into a folder and publishes them as the pipeline artifact `Server DSC Scripts`. It publishes only on `refs/heads/main`. |
 | **Deploy** (deployment job, `rolling`, `maxParallel: 100%`) | Runs on **every VM** in environment `<environment>-<serverGroup>`: |
 | 1. Download artifact | Into `$(Pipeline.Workspace)/$(Build.DefinitionName)`. |
 | 2. Download secure files | For each certificate in this machine's block, looks up `SecureFile` in the project's Secure Files library through the REST API (using `System.AccessToken`) and saves it to `Certificates\`. |
@@ -667,6 +670,34 @@ The scripts write to the console. Use `-Verbose` for per-resource detail, and `S
 ### 12.3 Testing a configuration safely
 
 There is no `-WhatIf` mode. Test new configurations on a disposable VM or a snapshot first. A good first check is to run against a block that contains only the new resource.
+
+### 12.4 Running the automated tests
+
+The repository includes automated tests for the **scripts**, not for your configuration. Run them after changing any script. They need no IIS and no administrator rights: IIS cmdlets are mocked, and files are only written to a temporary folder.
+
+| Test file | Covers |
+|---|---|
+| `ScriptAnalyzer.Tests.ps1` | Every script parses. The product scripts pass PSScriptAnalyzer with `PSScriptAnalyzerSettings.psd1`. The sample JSON is valid. |
+| `Convert-Tokens.Tests.ps1` | Token replacement, `-Values` priority, `-FailOnMissing`. |
+| `Ensure-Hosts.Tests.ps1` | Add, update, remove and idempotency, run against a copy of a hosts file. |
+| `Ensure-Directory.Tests.ps1` | Folder create and remove, attributes, NTFS grant and revoke (shares not covered). |
+| `Ensure-Certs.Tests.ps1` | Input validation and private-key file lookup (no certificate is imported). |
+| `Ensure-AppPool.Tests.ps1`, `Ensure-Website.Tests.ps1` | App pool and site logic, with IIS cmdlets mocked. |
+
+Run them with Windows PowerShell 5.1:
+
+```powershell
+# One-time: Pester 5 and PSScriptAnalyzer for the current user
+# (Windows ships Pester 3.4, which cannot run these tests)
+Install-Module Pester -MinimumVersion 5.5.0 -MaximumVersion 5.99.99 -Scope CurrentUser -SkipPublisherCheck
+Install-Module PSScriptAnalyzer -Scope CurrentUser
+
+.\tests\Invoke-Tests.ps1        # exit code 0 = all passed
+```
+
+To lint without running the tests: `Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\PSScriptAnalyzerSettings.psd1`.
+
+In the pipeline the tools are downloaded from the PowerShell Gallery on every build. If your build agents have no internet access, pre-install both modules on the agents (or publish them to an internal feed). Then remove the *Get test tools* step and the `-ModulePath` argument.
 
 ---
 

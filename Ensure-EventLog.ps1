@@ -85,16 +85,9 @@ foreach ($property in $eventLogsObject.PSObject.Properties) {
     $eventId = if ($logProps -is [System.Management.Automation.PSCustomObject]) { $logProps.EventId } else { $logProps["EventId"] }
     $level = if ($logProps -is [System.Management.Automation.PSCustomObject]) { $logProps.Level } else { $logProps["Level"] }
 
-    # If they supplied them, maybe they want a test event written when it's configured? Let's optionally do that.
-    # We won't throw an error if this part fails as it's secondary.
+    # EventId and Level are accepted but deliberately not used: writing a test event on
+    # every run would spam the log. The source is ready to receive events.
     if ($eventId -and $level) {
-        # $entryType = "Information"
-        # if ($level -match "Warn") { $entryType = "Warning" }
-        # elseif ($level -match "Err") { $entryType = "Error" }
-
-        try {
-            # Write-EventLog -LogName $logName -Source $sourceName -EventId $eventId -EntryType $entryType -Message "Configuration Applied via WinDSC" -ErrorAction SilentlyContinue
-            Write-Verbose "Configuration defines EventId $eventId and Level $level. Not writing test event to avoid log spam, but source is ready to receive them."
-        } catch { }
+        Write-Verbose "Configuration defines EventId $eventId and Level $level. Not writing test event to avoid log spam, but source is ready to receive them."
     }
 }

@@ -1,0 +1,74 @@
+BeforeAll {
+    $script = Join-Path (Split-Path $PSScriptRoot -Parent) 'Ensure-Hosts.ps1'
+
+    function Invoke-EnsureHosts {
+        param([object[]]$Entries)
+        & $script -Config ([pscustomobject]@{ Hosts = $Entries }) -HostsFilePath $hostsFile 3>$null 6>$null
+    }
+
+    function Get-HostsLines {
+        @(Get-Content $hostsFile | Where-Object { $_.Trim() -ne '' })
+    }
+}
+
+Describe 'Ensure-Hosts.ps1' {
+
+    BeforeEach {
+        $hostsFile = Join-Path $TestDrive 'hosts'
+        Set-Content -Path $hostsFile -Value @(
+            '# sample hosts file',
+            "127.0.0.1`tlocalhost",
+            "10.0.0.5`tsite1.local`tsite1-alias.local # web farm"
+        )
+    }
+
+    It 'processes a Hosts list with a single entry (review B28)' {
+        # A one-entry list used to be unrolled to a single object with no .Count, and skipped.
+        & $script -Config ([pscustomobject]@{ Hosts = @([pscustomobject]@{ HostName = 'only.local'; IpAddress = '10.2.2.2' }) }) -HostsFilePath $hostsFile 6>$null
+        Get-HostsLines | Should -Contain "10.2.2.2`tonly.local"
+    }
+
+    It 'appends a new entry' {
+        Invoke-EnsureHosts @([pscustomobject]@{ HostName = 'new.local'; IpAddress = '10.1.1.1' })
+        Get-HostsLines | Should -Contain "10.1.1.1`tnew.local"
+    }
+
+    It 'is idempotent: a second run changes nothing' {
+        $entry = [pscustomobject]@{ HostName = 'new.local'; IpAddress = '10.1.1.1' }
+        Invoke-EnsureHosts @($entry)
+        $afterFirst = Get-Content $hostsFile -Raw
+        Invoke-EnsureHosts @($entry)
+        Get-Content $hostsFile -Raw | Should -Be $afterFirst
+    }
+
+    It 'updates the IP of an existing name and keeps the other names and comment on that line' {
+        Invoke-EnsureHosts @([pscustomobject]@{ HostName = 'site1.local'; IpAddress = '10.0.0.9' })
+        $line = Get-HostsLines | Where-Object { $_ -match 'site1\.local' }
+        $line | Should -Match '^10\.0\.0\.9\s+site1\.local\s+site1-alias\.local'
+        $line | Should -Match '# web farm'
+    }
+
+    It 'removes only the named host from a shared line (Ensure = Absent)' {
+        Invoke-EnsureHosts @([pscustomobject]@{ HostName = 'site1.local'; Ensure = 'Absent' })
+        $line = Get-HostsLines | Where-Object { $_ -match 'alias' }
+        $line | Should -Match '^10\.0\.0\.5\s+site1-alias\.local'
+        $line | Should -Not -Match '\bsite1\.local'
+    }
+
+    It 'removes the whole line when its last name is removed' {
+        Invoke-EnsureHosts @([pscustomobject]@{ HostName = 'localhost'; Ensure = 'Absent' })
+        Get-HostsLines | Where-Object { $_ -match 'localhost' } | Should -BeNullOrEmpty
+    }
+
+    It 'skips a Present entry with no IP instead of corrupting the line (review B14)' {
+        $before = Get-Content $hostsFile -Raw
+        Invoke-EnsureHosts @([pscustomobject]@{ HostName = 'site1.local' })
+        Get-Content $hostsFile -Raw | Should -Be $before
+    }
+
+    It 'skips a Present entry with an invalid IP' {
+        $before = Get-Content $hostsFile -Raw
+        Invoke-EnsureHosts @([pscustomobject]@{ HostName = 'bad.local'; IpAddress = '999.1.1.1' })
+        Get-Content $hostsFile -Raw | Should -Be $before
+    }
+}

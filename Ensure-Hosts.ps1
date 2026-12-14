@@ -14,14 +14,21 @@
         "IPAddress": "127.0.0.1",
         "HostName": "site1.local"
     }
+
+.PARAMETER HostsFilePath
+    Path of the hosts file to manage. Defaults to the system hosts file.
+    Mainly useful for testing against a copy.
 #>
 [CmdletBinding()]
 param (
     [Parameter(Mandatory = $true)]
-    [object]$Config
+    [object]$Config,
+
+    [Parameter(Mandatory = $false)]
+    [string]$HostsFilePath = "$env:windir\System32\drivers\etc\hosts"
 )
 
-$hostsFilePath = "$env:windir\System32\drivers\etc\hosts"
+$hostsFilePath = $HostsFilePath
 
 # We must run elevated to write to the hosts file
 if (-not (Test-Path $hostsFilePath)) {
@@ -29,7 +36,10 @@ if (-not (Test-Path $hostsFilePath)) {
     return
 }
 
-$hostsArray = if ($Config.Hosts -is [array]) { $Config.Hosts } else { @($Config.Hosts) }
+# @() keeps this an array. Assigning the result of an if/else unrolled a one-entry
+# list into a single PSCustomObject, which has no .Count in Windows PowerShell 5.1,
+# so a Hosts list with exactly one entry was silently ignored.
+$hostsArray = @($Config.Hosts | Where-Object { $null -ne $_ })
 
 if ($hostsArray.Count -gt 0) {
     foreach ($hostConfig in $hostsArray) {
