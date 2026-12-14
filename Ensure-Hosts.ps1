@@ -42,6 +42,16 @@ if ($hostsArray.Count -gt 0) {
             continue
         }
 
+        # Present entries need a valid IP. Without this check, an entry whose IP was
+        # missing rewrote an existing hosts line with no IP at all, corrupting it.
+        if ($ensure -ne "Absent") {
+            $parsedIp = $null
+            if (-not $ip -or -not [System.Net.IPAddress]::TryParse($ip, [ref]$parsedIp)) {
+                Write-Warning "Host entry '$hostname' has a missing or invalid IpAddress ('$ip'). Skipping."
+                continue
+            }
+        }
+
         # Read the current contents of the hosts file
         $hostsContent = Get-Content -Path $hostsFilePath
         $matchFound = $false

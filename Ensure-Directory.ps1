@@ -44,7 +44,9 @@ if ($ensureDir -eq "Absent") {
 
 # 2. Apply Attributes
 if ($Config.Attributes) {
-    $item = Get-Item -Path $Config.Path
+    # -Force: without it Get-Item cannot see hidden folders, so a folder set to
+    # Hidden made every later run fail here.
+    $item = Get-Item -Path $Config.Path -Force
     
     if ($null -ne $Config.Attributes.ReadOnly) {
         if ($item.Attributes.HasFlag([System.IO.FileAttributes]::ReadOnly) -ne $Config.Attributes.ReadOnly) {
@@ -52,7 +54,7 @@ if ($Config.Attributes) {
             if ($Config.Attributes.ReadOnly) {
                 $item.Attributes = $item.Attributes -bor [System.IO.FileAttributes]::ReadOnly
             } else {
-                $item.Attributes = $item.Attributes -band (-not [System.IO.FileAttributes]::ReadOnly)
+                $item.Attributes = $item.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
             }
         }
     }
@@ -63,7 +65,7 @@ if ($Config.Attributes) {
             if ($Config.Attributes.Hidden) {
                 $item.Attributes = $item.Attributes -bor [System.IO.FileAttributes]::Hidden
             } else {
-                $item.Attributes = $item.Attributes -band (-not [System.IO.FileAttributes]::Hidden)
+                $item.Attributes = $item.Attributes -band (-bnot [System.IO.FileAttributes]::Hidden)
             }
         }
     }
@@ -74,7 +76,7 @@ if ($Config.Attributes) {
              if ($Config.Attributes.System) {
                 $item.Attributes = $item.Attributes -bor [System.IO.FileAttributes]::System
             } else {
-                $item.Attributes = $item.Attributes -band (-not [System.IO.FileAttributes]::System)
+                $item.Attributes = $item.Attributes -band (-bnot [System.IO.FileAttributes]::System)
             }
         }
     }
@@ -90,9 +92,12 @@ if ($Config.Permissions) {
         $ensurePerm = if ($perm.Ensure) { $perm.Ensure } else { "Present" }
 
         if ($ensurePerm -eq "Absent") {
-            $rules = $acl.Access | Where-Object { 
-                $_.IdentityReference.Value -eq $acc -or 
-                $_.IdentityReference.Value -match "\\$acc`$" 
+            # Match "DOMAIN\user" exactly, or a bare name ("Administrators") against
+            # "BUILTIN\Administrators". Plain string comparison: account names must not
+            # be treated as regex (e.g. "Domain\OldUser" contains the invalid escape "\O").
+            $rules = $acl.Access | Where-Object {
+                $_.IdentityReference.Value -eq $acc -or
+                $_.IdentityReference.Value.EndsWith("\$acc", [System.StringComparison]::OrdinalIgnoreCase)
             }
             if ($rules) {
                 foreach ($rule in $rules) {

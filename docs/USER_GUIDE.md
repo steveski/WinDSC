@@ -141,7 +141,7 @@ Notes:
 
 Each resource is checked before it is changed. Running the same configuration twice should make no further functional changes. Two exceptions: NTFS ACLs and the app pool identity are written on every run.
 
-Most failures inside a resource, such as a bad IIS property name or a failed share grant, are reported as **warnings** and the run continues. A few failures are **terminating** and stop the run: an invalid time zone, an event source that cannot be created, a certificate import failure or a missing certificate file. Because of this split, a run that exits successfully can still contain warnings. Always review the output (see [section 12](#12-operations-and-troubleshooting)).
+Most failures inside a resource, such as a bad IIS property name or a failed share grant, are reported as **warnings** and the run continues. A few failures are **terminating** and stop the run: an invalid time zone, an event source that cannot be created, or a certificate that cannot be imported (for example, a wrong password). Because of this split, a run that exits successfully can still contain warnings. Always review the output (see [section 12](#12-operations-and-troubleshooting)).
 
 ---
 
@@ -292,9 +292,9 @@ If a share already exists but points to a different folder, the script warns and
 |---|---|---|
 | `Name` | string | Pool name. **Required.** |
 | `Ensure` | string | `Absent` removes the pool. |
-| `ManagedRuntimeVersion` | string | `"v4.0"`, `"v2.0"` or `""` (No Managed Code). **Always specify this.** If omitted, the pool is set to No Managed Code. |
-| `ManagedPipelineMode` | string | `"Integrated"` or `"Classic"`. **Always specify this.** |
-| `Enable32BitAppOnWin64` | bool | Defaults to `false` when omitted. |
+| `ManagedRuntimeVersion` | string | `"v4.0"`, `"v2.0"` or `""` (No Managed Code). If omitted, the current value is left unchanged (new pools get the IIS default, `v4.0`). |
+| `ManagedPipelineMode` | string | `"Integrated"` or `"Classic"`. If omitted, the current value is left unchanged. |
+| `Enable32BitAppOnWin64` | bool | If omitted, the current value is left unchanged. |
 | `IdentityName` | string | Service account for the pool. Applied only when it exactly equals the `-SvcAccount` value passed to the orchestrator (see [8.1](#81-application-pool-service-account)). |
 | `AdvancedSettings` | object | Any app pool property (see below). |
 
@@ -306,7 +306,7 @@ If a share already exists but points to a different folder, the script warns and
    ```json
    "recycling.periodicRestart.schedule": [ { "value": "02:00:00" }, { "value": "15:00:00" } ]
    ```
-4. A key **with** `/` is treated as a configuration path. It is split at the **last `.`** and filtered to this pool, e.g. `"system.applicationHost/applicationPools/add.autoStart": true`. Only attributes directly on the `<add>` element work this way. Use rule 2 for nested elements.
+4. A key **with** `/` is treated as a configuration path under this pool's `<add>` element. It must start with `system.applicationHost/applicationPools/add`, and it is split at the later of the last `.` or the last `/`. For example, `"system.applicationHost/applicationPools/add.autoStart": true` or `"system.applicationHost/applicationPools/add/processModel.idleTimeout": "00:00:00"`. Other paths are skipped with a warning. Rule 2 is usually simpler.
 
 Example:
 
@@ -340,7 +340,7 @@ Example:
 | `MachineKeys` | array | `{ "Section": "system.web/machineKey", "Property": "validationKey", "Value": "…" }`. You can usually use `AdvancedSettings` paths instead. |
 | `WebApps` | array | Nested applications (see below). |
 
-**Bindings:** missing bindings are **added**. Bindings that are not in the configuration are **not removed**. When a new site is created, the first binding's port and host header are used. Create sites with an `http` binding first: the protocol of that first binding is not applied at creation time (see [section 13](#13-known-limitations)). Certificates are **not** attached to `https` bindings.
+**Bindings:** missing bindings are **added**. Bindings that are not in the configuration are **not removed**. When a new site is created, it gets the first binding's protocol, port and host header. The remaining bindings are then added. Certificates are **not** attached to `https` bindings (see [section 13](#13-known-limitations)).
 
 **Site `AdvancedSettings` key rules**
 
@@ -389,7 +389,7 @@ Common recipes:
 | Property | Type | Description |
 |---|---|---|
 | `HostName` | string | **Required.** |
-| `IpAddress` | string | **Required for `Present`.** |
+| `IpAddress` | string | **Required for `Present`.** Must be a valid IPv4 or IPv6 address. Entries with a missing or invalid address are skipped with a warning. |
 | `Ensure` | string | `Absent` removes the name from every line it appears on. If a line has no names left, the line is removed. |
 
 If the host name already exists with a different IP, the whole line is rewritten with the new IP. Any other names on that line move with it.
@@ -424,7 +424,7 @@ A source that is already registered to a different log is reported but not moved
 | `PasswordKey` | string | Name of the **environment variable** that holds the PFX password. |
 | `ManageForAccount` | string | `Computer` → `LocalMachine\My`; `User` → `CurrentUser\My` of the account running the script. |
 | `ReadAccessAccounts` | array of string | Accounts given **Read** access to the private key. Machine store only. |
-| `Accounts` | object | Optional map of `account → "Read"` or `"FullControl"` for private-key access, applied with `icacls`. Machine store and CNG keys only. |
+| `Accounts` | object | Optional map of `account → "Read"` or `"FullControl"` for private-key access, applied with `icacls`. Machine store only. |
 
 **Remove (`Absent`)**
 
@@ -658,9 +658,8 @@ The scripts write to the console. Use `-Verbose` for per-resource detail, and `S
 | `The term '.\Ensure-…ps1' is not recognized` | The working directory is not the script folder. `cd` to it first. |
 | `Failed to parse JSON configuration file` | An unescaped `\` or `"` in a value, often introduced by a substituted token. Validate with `Get-Content file -Raw \| ConvertFrom-Json`. |
 | `Failed to set property 'X' … Check property spelling/casing!` | The property does not exist at that path. Check its name in `%windir%\System32\inetsrv\config\schema\IIS_schema.xml`, or with `Get-ItemProperty IIS:\Sites\<site> \| fl *`. |
-| App pool switched to *No Managed Code* | `ManagedRuntimeVersion` was omitted. Always set it. |
 | App pool identity not applied | `IdentityName` does not exactly match `-SvcAccount`, or `-SvcAccount` was not passed. |
-| `Certificate file not found` / `Cannot find path …\Certificates\…` | The PFX is not in `.\Certificates`, or the working directory is wrong. |
+| `Certificate file not found` | The PFX is not in `.\Certificates`, or the working directory is wrong. The certificate is skipped and the run continues. |
 | `Failed to resolve password variable` | The environment variable named by `PasswordKey` is not set in the process (see [9.4](#94-secret-variables-and-environment-mapping)). |
 | App pool fails to start with a logon failure | Wrong password. If you pass `-SvcAccountPwd` on the command line, `$`, `` ` `` or `"` in it are interpreted by PowerShell. Use `WINDSC_SVC_ACCOUNT_PWD` instead. |
 | Feature installed but not working | A reboot is pending. Check `Get-WindowsFeature` and restart. |
@@ -677,9 +676,8 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 
 **Functional**
 
-- Sites are created with the first binding's port and host but always with protocol `http`. HTTPS certificate binding is not supported.
+- HTTPS certificate binding is not supported: `https` bindings are created without a certificate.
 - Bindings and NTFS rights not in the configuration are never removed. Resources are not fully declarative.
-- Omitting `ManagedRuntimeVersion`, `ManagedPipelineMode` or `Enable32BitAppOnWin64` on an app pool resets them to defaults.
 - Only one service account per run.
 - No `-WhatIf` or drift-report mode, no reboot handling, and no summary or exit code that reflects warnings.
 - Certificates are processed after websites.

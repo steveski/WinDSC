@@ -51,22 +51,27 @@ if (-not (Test-Path "IIS:\AppPools\$poolName")) {
 $pool = Get-Item "IIS:\AppPools\$poolName"
 $changes = $false
 
-if ($pool.managedRuntimeVersion -ne $Config.ManagedRuntimeVersion) {
-    Write-Verbose "Setting managedRuntimeVersion to $($Config.ManagedRuntimeVersion)"
-    $pool.managedRuntimeVersion = $Config.ManagedRuntimeVersion
-    $changes = $true
+# Only manage properties the configuration actually specifies. An omitted property
+# must leave the pool unchanged rather than reset it (e.g. to No Managed Code).
+# Note: ManagedRuntimeVersion "" is a real value (No Managed Code), so test for the
+# property's presence, not its truthiness.
+$basicProperties = [ordered]@{
+    ManagedRuntimeVersion = 'managedRuntimeVersion'
+    Enable32BitAppOnWin64 = 'enable32BitAppOnWin64'
+    ManagedPipelineMode   = 'managedPipelineMode'
 }
 
-if ($pool.enable32BitAppOnWin64 -ne $Config.Enable32BitAppOnWin64) {
-    Write-Verbose "Setting enable32BitAppOnWin64 to $($Config.Enable32BitAppOnWin64)"
-    $pool.enable32BitAppOnWin64 = $Config.Enable32BitAppOnWin64
-    $changes = $true
-}
+foreach ($configName in $basicProperties.Keys) {
+    $configProperty = $Config.PSObject.Properties[$configName]
+    if ($null -eq $configProperty -or $null -eq $configProperty.Value) { continue }
 
-if ($pool.managedPipelineMode -ne $Config.ManagedPipelineMode) {
-    Write-Verbose "Setting managedPipelineMode to $($Config.ManagedPipelineMode)"
-    $pool.managedPipelineMode = $Config.ManagedPipelineMode
-    $changes = $true
+    $iisName = $basicProperties[$configName]
+    $desired = $configProperty.Value
+    if ([string]$pool.$iisName -ne [string]$desired) {
+        Write-Verbose "Setting $iisName from '$($pool.$iisName)' to '$desired'"
+        $pool.$iisName = $desired
+        $changes = $true
+    }
 }
 
 if ($changes) {
@@ -113,14 +118,22 @@ if ($advSettings) {
             Write-Verbose "Dynamically setting advanced property '$propName' on AppPool '$poolName'"
             try {
                 if ($propName -match "/") {
-                    # It's an explicit WebConfiguration path (like system.applicationHost/applicationPools/...)
-                    $lastDotIndex = $propName.LastIndexOf('.')
-                    if ($lastDotIndex -gt -1) {
-                        $filter = $propName.Substring(0, $lastDotIndex)
-                        $name = $propName.Substring($lastDotIndex + 1)
-                        Set-WebConfigurationProperty -PSPath "IIS:\" -Filter "$filter[@name='$poolName']" -Name $name -Value $propValue -ErrorAction Stop
+                    # It's an explicit WebConfiguration path under this pool's <add> element, e.g.
+                    #   system.applicationHost/applicationPools/add.autoStart
+                    #   system.applicationHost/applicationPools/add/processModel.idleTimeout
+                    # Split at the last '.' or '/' (same rule as Ensure-Website.ps1), then put
+                    # the [@name='pool'] predicate on the <add> element, not on the last element.
+                    $splitIndex = [Math]::Max($propName.LastIndexOf('.'), $propName.LastIndexOf('/'))
+                    $filter = $propName.Substring(0, $splitIndex)
+                    $name = $propName.Substring($splitIndex + 1)
+
+                    $poolElementPattern = '^(system\.applicationHost/applicationPools/add)(/.*)?$'
+                    if ($filter -match $poolElementPattern) {
+                        $filter = "$($Matches[1])[@name='$poolName']$($Matches[2])"
+                        Set-WebConfigurationProperty -PSPath "IIS:\" -Filter $filter -Name $name -Value $propValue -ErrorAction Stop
                     } else {
-                        Write-Warning "WebConfiguration property '$propName' must contain a dot separator for the property name."
+                        Write-Warning "App pool configuration path '$propName' must start with 'system.applicationHost/applicationPools/add'. Use a dotted property name (e.g. 'processModel.idleTimeout') for everything else."
+                        continue
                     }
                 } else {
                     Set-ItemProperty "IIS:\AppPools\$poolName" -Name $propName -Value $propValue -ErrorAction Stop

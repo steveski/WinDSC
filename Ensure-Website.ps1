@@ -124,12 +124,34 @@ if (-not (Test-Path "IIS:\Sites\$siteName")) {
     $firstBinding = $Config.Bindings[0]
     $port = if ($firstBinding.Port) { $firstBinding.Port } else { 80 }
     $protocol = if ($firstBinding.Protocol) { $firstBinding.Protocol } else { "http" }
-    $hostHeader = if ($firstBinding.HostHeader) { $firstBinding.HostHeader } else { "*" }
+    # Empty (not "*") = all host names; this is also how the bindings check below
+    # represents "no host header", so the created binding is recognised there.
+    $hostHeader = if ($firstBinding.HostHeader) { $firstBinding.HostHeader } else { "" }
 
     # Ensure content path directory exists first (though Ensure-Directory should have run, duplication for safety)
     if (-not (Test-Path $Config.ContentPath)) { New-Item -Path $Config.ContentPath -ItemType Directory -Force | Out-Null }
 
-    New-Website -Name $siteName -Port $port -IPAddress "*" -HostHeader $hostHeader -PhysicalPath $Config.ContentPath -ApplicationPool $Config.AppPool -Force
+    # New-Website only knows http and https (-Ssl). Without -Ssl it always creates an
+    # http binding, so an https first binding used to become http on port 443.
+    $newSiteParams = @{
+        Name            = $siteName
+        Port            = $port
+        IPAddress       = "*"
+        HostHeader      = $hostHeader
+        PhysicalPath    = $Config.ContentPath
+        ApplicationPool = $Config.AppPool
+        Force           = $true
+    }
+    if ($protocol -eq "https") { $newSiteParams.Ssl = $true }
+
+    New-Website @newSiteParams | Out-Null
+
+    if ($protocol -notin @("http", "https")) {
+        # e.g. net.tcp or ftp: New-Website created a placeholder http binding. Remove it;
+        # the bindings step below adds the configured bindings with the right protocol.
+        Write-Verbose "Removing placeholder http binding created for non-http first binding ($protocol)"
+        Get-WebBinding -Name $siteName | Remove-WebBinding
+    }
 } else {
     # Update Physical Path if changed
     $site = Get-Item "IIS:\Sites\$siteName"
