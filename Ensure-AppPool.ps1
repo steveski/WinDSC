@@ -136,7 +136,7 @@ if ($advSettings) {
 # 4 Set AppPool Identity if provided
 $IdentityName = $Config.IdentityName
 if (($SvcAccount -eq $IdentityName) -and (Test-Path "IIS:\AppPools\$poolName")) {
-    Write-Host "Setting App Pool Identity - $IdentityName - $SvcAccount - $SvcAccountPwd - poolName - $poolName"
+    Write-Host "Setting App Pool Identity for pool '$poolName' to '$SvcAccount'"
     Set-ItemProperty -Path "IIS:\AppPools\$poolName" -Name processModel -Value @{ userName = "$SvcAccount"; password = "$SvcAccountPwd"; identityType = 3 }
 
 }

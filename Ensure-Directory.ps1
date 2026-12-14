@@ -133,7 +133,7 @@ if ($Config.Permissions) {
                 Write-Verbose "Added/Updated permission for $acc"
             }
             catch {
-                Write-Warning "Failed to create access rule for $acc: $_"
+                Write-Warning "Failed to create access rule for ${acc}: $_"
             }
         }
     }
@@ -192,7 +192,7 @@ foreach ($shareConfig in $sharesToProcess) {
                        Revoke-SmbShareAccess -Name $shareName -AccountName $acc -Force | Out-Null
                        Write-Host "Removed explicit Share Access for $acc on $shareName" -ForegroundColor DarkYellow
                    } catch {
-                       Write-Warning "Failed to revoke share access for $acc: $_"
+                       Write-Warning "Failed to revoke share access for ${acc}: $_"
                    }
                } else {
                    $access = $perm.Access
@@ -205,7 +205,7 @@ foreach ($shareConfig in $sharesToProcess) {
                        Grant-SmbShareAccess -Name $shareName -AccountName $acc -AccessRight $access -Force | Out-Null
                        Write-Verbose "Granted Share Access: $access to $acc on $shareName"
                    } catch {
-                       Write-Warning "Failed to grant share access for $acc: $_"
+                       Write-Warning "Failed to grant share access for ${acc}: $_"
                    }
                }
            }

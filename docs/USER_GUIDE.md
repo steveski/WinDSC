@@ -1,0 +1,797 @@
+# WinDSC — User Guide
+
+**Windows Server & IIS Configuration-as-Code**
+
+| | |
+|---|---|
+| Document version | 1.0 |
+| Applies to | Repository `main` at commit `46752c3` |
+| Date | 14 December 2026 |
+| Audience | Infrastructure engineers, DevOps engineers and release managers who provision on-premises Windows/IIS servers |
+
+---
+
+## Contents
+
+1. [Introduction](#1-introduction)
+2. [Components](#2-components)
+3. [Requirements](#3-requirements)
+4. [How it works](#4-how-it-works)
+5. [Quick start (manual run)](#5-quick-start-manual-run)
+6. [Configuration file reference](#6-configuration-file-reference)
+7. [Token substitution](#7-token-substitution)
+8. [Secrets, service accounts and certificates](#8-secrets-service-accounts-and-certificates)
+9. [Azure DevOps pipeline integration](#9-azure-devops-pipeline-integration)
+10. [Integrating into on-premises server provisioning](#10-integrating-into-on-premises-server-provisioning)
+11. [Exporting an existing IIS site](#11-exporting-an-existing-iis-site)
+12. [Operations and troubleshooting](#12-operations-and-troubleshooting)
+13. [Known limitations](#13-known-limitations)
+14. [Security considerations](#14-security-considerations)
+- [Appendix A: Complete example configuration](#appendix-a-complete-example-configuration)
+- [Appendix B: Resource ordering and dependency rules](#appendix-b-resource-ordering-and-dependency-rules)
+
+---
+
+## 1. Introduction
+
+### 1.1 Purpose
+
+WinDSC is a set of PowerShell scripts that bring a Windows Server into a declared state. You describe the state in one JSON file (`MachineConfiguration.json`). The scripts compare the server with that description and change only what differs.
+
+WinDSC can manage:
+
+- Operating system time zone
+- Windows Server roles and features
+- File system directories, attributes, NTFS permissions and SMB shares
+- The `hosts` file
+- Custom Windows Event Log sources
+- Certificates in the local machine or current user *Personal* store, including private-key permissions
+- IIS server-wide (root `web.config`) settings
+- IIS application pools, including identity and any advanced property
+- IIS websites, bindings, failed request tracing, authentication, machine keys and nested web applications
+
+### 1.2 What WinDSC is *not*
+
+Despite the name, WinDSC does **not** use the PowerShell Desired State Configuration platform. There is no Local Configuration Manager (LCM), MOF compilation, pull server or `Configuration` keyword. WinDSC is a set of ordinary, idempotent PowerShell scripts that you run on the target server, either by hand or from a pipeline agent. It does not monitor for drift between runs. Drift is corrected only when the scripts run again.
+
+### 1.3 Terminology
+
+| Term | Meaning |
+|---|---|
+| **Configuration block** | One object in the top-level JSON array. It applies to the servers listed in its `TargetMachineNames`. |
+| **Target machine** | The server on which the scripts run. It is matched by `$env:COMPUTERNAME`. |
+| **Ensure** | Per-resource switch: `Present` (default) creates or updates the resource; `Absent` removes it. |
+| **Token** | A placeholder of the form `#{Name}#` that `Convert-Tokens.ps1` replaces with a secret or an environment-specific value before the configuration is applied. |
+| **Advanced setting** | A free-form key/value pair passed straight to the IIS configuration system, for properties that have no dedicated field in the schema. |
+
+---
+
+## 2. Components
+
+| File | Role |
+|---|---|
+| `Apply-DesiredStateConfiguration.ps1` | **Entry point / orchestrator.** Loads the JSON, finds the configuration block(s) for this machine and calls the `Ensure-*` scripts in a fixed order. |
+| `Ensure-Server-Features.ps1` | Installs or removes Windows roles and features (`Install-WindowsFeature` / `Uninstall-WindowsFeature`). |
+| `Ensure-Directory.ps1` | Creates or removes folders and sets attributes, NTFS ACLs and SMB shares and their permissions. |
+| `Ensure-AppPool.ps1` | Creates or removes IIS application pools and sets their runtime, pipeline mode, identity and advanced properties. |
+| `Ensure-Website.ps1` | Creates or removes IIS sites and web applications and sets bindings, failed request tracing, advanced settings and machine keys. Also applies server-wide `IISServerAdvancedSettings`. |
+| `Ensure-Hosts.ps1` | Adds, updates or removes entries in `%windir%\System32\drivers\etc\hosts`. |
+| `Ensure-EventLog.ps1` | Creates or removes Event Log sources. |
+| `Ensure-Certs.ps1` | Imports PFX certificates and grants private-key access, or removes certificates by thumbprint. |
+| `Convert-Tokens.ps1` | Replaces `#{Token}#` placeholders in a file or folder with values from environment variables or a hashtable. |
+| `Export-IISConfiguration.ps1` | Reads an existing IIS site, its applications and its pools, and writes them out as text or as JSON in roughly the WinDSC schema. |
+| `Apply-DesiredStateConfiguration.yml` | Azure DevOps YAML pipeline that packages the scripts, deploys them to an environment of registered VMs, downloads certificates, substitutes tokens and runs the orchestrator. |
+| `MachineConfiguration.json` | Sample configuration covering every resource type. |
+
+> **Note:** `Readme.md` and the script's own help text refer to `Apply-IISConfiguration.ps1`. That is the script's former name. The current entry point is `Apply-DesiredStateConfiguration.ps1`.
+
+---
+
+## 3. Requirements
+
+### 3.1 Target server
+
+| Requirement | Detail |
+|---|---|
+| Operating system | Windows Server 2016 or later. The `ServerManager` module is needed for feature management. On a client OS the feature step is skipped with a warning. |
+| PowerShell | Windows PowerShell 5.1. The scripts use the `WebAdministration` module, which is designed for Windows PowerShell. PowerShell 7 is not supported. |
+| IIS | The `Web-Server` role and `Web-Scripting-Tools` (IIS Management Scripts and Tools, which supplies the `WebAdministration` module) must be installed before any IIS resource is processed. You can install them in the same run through `EnabledFeatures`, because features are processed before IIS resources. |
+| ASP.NET | `machineKey` and other `system.web/*` settings only take effect when ASP.NET 4.x is installed (for example the `Web-Asp-Net45` feature). |
+| Privileges | Run elevated as a local Administrator. Writing the hosts file, ACLs, the certificate store, IIS configuration and features all require it. |
+| SMB | The `SmbShare` module is needed for shares. It is present on all supported Server versions. |
+| Execution policy | It must allow the scripts to run, for example `RemoteSigned` with the files unblocked, or `Bypass` for the pipeline. |
+
+### 3.2 Pipeline (optional)
+
+- An Azure DevOps organization and project.
+- An **Environment** with each target server registered as a **Virtual machine resource**. The registration installs an agent on the server, which must run with local Administrator rights.
+- Variable groups, secure files and the *Allow scripts to access the OAuth token* setting, as described in [section 9](#9-azure-devops-pipeline-integration).
+
+---
+
+## 4. How it works
+
+### 4.1 Execution flow
+
+```
+Apply-DesiredStateConfiguration.ps1
+ ├─ Load and parse the JSON file (stop on failure)
+ ├─ Import WebAdministration
+ └─ For EACH configuration block whose TargetMachineNames contains $env:COMPUTERNAME:
+      0.   TimeZone                    (inline)
+      0.5  EnabledFeatures / DisabledFeatures   → Ensure-Server-Features.ps1
+      0.75 IISServerAdvancedSettings   → Ensure-Website.ps1 (global mode)
+      1.   Directories                 → Ensure-Directory.ps1   (once per directory)
+      2.   IISAppPools                 → Ensure-AppPool.ps1     (once per pool)
+      3.   IISWebSites                 → Ensure-Website.ps1     (once per site)
+      4.   Hosts                       → Ensure-Hosts.ps1
+      5.   EventLogs                   → Ensure-EventLog.ps1
+      6.   Certificates                → Ensure-Certs.ps1
+```
+
+Notes:
+
+- **Matching** compares `$env:COMPUTERNAME` (the NetBIOS name) with each entry in `TargetMachineNames`. The comparison is exact and not case-sensitive. Wildcards, FQDNs and IP addresses are not supported.
+- **Multiple matches:** every block that lists the machine is applied, in file order. You can use this deliberately, for example a "common baseline" block followed by a "role-specific" block. The same resource defined in two blocks is applied twice, and the last one wins.
+- **No match:** the script prints a warning and exits successfully without changing anything.
+- **Working directory:** the orchestrator calls helpers as `.\Ensure-*.ps1`, and the certificate step reads `.\Certificates\`. **Always run it from the folder that contains the scripts.**
+- **Certificates are processed last.** An HTTPS binding created in step 3 cannot reference a certificate imported in step 6 during the same run. WinDSC does not bind certificates to sites at all (see [section 13](#13-known-limitations)).
+
+### 4.2 Idempotency and error behaviour
+
+Each resource is checked before it is changed. Running the same configuration twice should make no further functional changes. Two exceptions: NTFS ACLs and the app pool identity are written on every run.
+
+Most failures inside a resource, such as a bad IIS property name or a failed share grant, are reported as **warnings** and the run continues. A few failures are **terminating** and stop the run: an invalid time zone, an event source that cannot be created, a certificate import failure or a missing certificate file. Because of this split, a run that exits successfully can still contain warnings. Always review the output (see [section 12](#12-operations-and-troubleshooting)).
+
+---
+
+## 5. Quick start (manual run)
+
+1. Copy the repository (or the published artifact) to the server, for example `C:\WinDSC`.
+2. Unblock the files if they were downloaded:
+   ```powershell
+   Get-ChildItem C:\WinDSC -Recurse | Unblock-File
+   ```
+3. Edit `MachineConfiguration.json`. Add the server's `COMPUTERNAME` to `TargetMachineNames` and remove resources you do not need.
+4. Supply token values and certificate passwords as environment variables (see sections [7](#7-token-substitution) and [8](#8-secrets-service-accounts-and-certificates)), and resolve the tokens **into a copy** of the file:
+   ```powershell
+   cd C:\WinDSC
+   Copy-Item .\MachineConfiguration.json .\MachineConfiguration.resolved.json
+   $env:SubstMachineKeyValidationKey = '<128 hex chars>'
+   $env:SubstMachineKeyDecryptionKey = '<64 hex chars>'
+   .\Convert-Tokens.ps1 -TargetPath .\MachineConfiguration.resolved.json
+   ```
+5. Place any PFX files referenced by `Certificates[].SecureFile` in `C:\WinDSC\Certificates\`.
+6. From an **elevated** Windows PowerShell 5.1 prompt, run:
+   ```powershell
+   cd C:\WinDSC
+   .\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.resolved.json -Verbose
+   ```
+   To set an app pool identity, also pass `-SvcAccount 'DOMAIN\svc-app' -SvcAccountPwd '<password>'` (see [8.1](#81-application-pool-service-account)).
+7. Delete `MachineConfiguration.resolved.json` and the `Certificates` folder afterwards. They contain secrets.
+
+---
+
+## 6. Configuration file reference
+
+### 6.1 File structure
+
+The file is a **JSON array** of configuration blocks:
+
+```json
+[
+  { "TargetMachineNames": ["WEB01", "WEB02"], "...": "..." },
+  { "TargetMachineNames": ["APP01"],          "...": "..." }
+]
+```
+
+Every key in a block is optional except `TargetMachineNames`. A key that is omitted means "do not manage this resource type". It does **not** mean "remove everything of this type".
+
+Escape backslashes in JSON strings: `"c:\\inetpub\\site1"`, `"DOMAIN\\user"`.
+
+### 6.2 The `Ensure` property
+
+Supported on: app pools, websites, web apps, directories, NTFS permissions, shares, share permissions, hosts entries, event log sources and certificates.
+
+| Value | Behaviour |
+|---|---|
+| `"Present"` (default) | Create the resource if missing and update it to match. |
+| `"Absent"` | Remove the resource if it exists. Only the identifying property is needed (`Name`, `SiteName`, `Path`, `HostName`, `AccountName`, `Thumbprint`). |
+
+> ⚠ `Absent` is destructive. A directory with `"Ensure": "Absent"` is deleted **recursively, with all its contents**. A website with `Absent` is removed from IIS, but its content folder is left on disk.
+
+### 6.3 `TargetMachineNames` — *array of string, required*
+
+The NetBIOS computer names this block applies to.
+
+```json
+"TargetMachineNames": ["WEB01", "WEB02"]
+```
+
+### 6.4 `TimeZone` — *string*
+
+A Windows time zone ID, as listed by `Get-TimeZone -ListAvailable | Select Id`.
+
+```json
+"TimeZone": "AUS Eastern Standard Time"
+```
+
+An invalid ID stops the run.
+
+### 6.5 `EnabledFeatures` / `DisabledFeatures` — *array of string*
+
+Windows feature names, as listed by `Get-WindowsFeature`.
+
+```json
+"EnabledFeatures":  ["Web-Server", "Web-Asp-Net45", "Web-Scripting-Tools"],
+"DisabledFeatures": ["Web-Dir-Browsing"]
+```
+
+- Enabled features are installed with `-IncludeManagementTools`.
+- Disabled features are uninstalled with **`-Remove`**. This also deletes the feature's payload from the component store, so installing it again later needs installation media or Windows Update access.
+- If a feature change needs a reboot, WinDSC does **not** restart the server. Check the output and schedule a reboot yourself.
+
+### 6.6 `IISServerAdvancedSettings` — *object, or array of objects*
+
+Server-wide settings written to the .NET **root `web.config`** (`MACHINE/WEBROOT`). They become the default inherited by every site. Each key must be a configuration path containing `/`. The path is split at the last `.` or `/`: everything before it is the section, and everything after it is the attribute.
+
+```json
+"IISServerAdvancedSettings": [
+  {
+    "system.web/machineKey/validation": "HMACSHA256",
+    "system.web/machineKey/decryption": "AES",
+    "system.web/machineKey/validationKey": "#{SubstGlobalMachineKeyValidationKey}#",
+    "system.web/machineKey/decryptionKey": "#{SubstGlobalMachineKeyDecryptionKey}#"
+  }
+]
+```
+
+Keys without `/` are ignored with a warning.
+
+### 6.7 `Directories` — *array of object*
+
+| Property | Type | Description |
+|---|---|---|
+| `Path` | string | Absolute folder path. **Required.** Created if missing, including parent folders. |
+| `Ensure` | string | `Absent` deletes the folder **recursively**. |
+| `Attributes` | object | `ReadOnly`, `Hidden`, `System` (bool). Omitted keys are not changed. |
+| `Permissions` | array | NTFS access rules (see below). |
+| `Shares` | array | SMB shares on this folder. A single object under `Share` is also accepted. |
+
+**`Permissions[]` (NTFS)**
+
+| Property | Type | Default | Description |
+|---|---|---|---|
+| `AccountName` | string | — | `Administrators`, `IIS_IUSRS`, `DOMAIN\\user`, `IIS AppPool\\Pool1`, … |
+| `Access` | string | — | A `FileSystemRights` value: `FullControl`, `Modify`, `ReadAndExecute`, `ListDirectory`, `Read`, `Write`. Several values can be combined as a comma-separated list, e.g. `"Read, Write"`. |
+| `Type` | string | `Allow` | `Allow` or `Deny`. |
+| `Inheritance` | string | `ContainerInherit, ObjectInherit` | `InheritanceFlags`. |
+| `Propagation` | string | `None` | `PropagationFlags`. |
+| `Ensure` | string | `Present` | `Absent` removes the account's **explicit** rules. Inherited rules are not touched. |
+
+Permissions are **additive**. A `Present` rule adds rights; it never takes away rights the account already has. To reduce an account's access, add an `Absent` entry for the account followed by a `Present` entry with the new rights.
+
+**`Shares[]` (SMB)**
+
+| Property | Type | Description |
+|---|---|---|
+| `Name` | string | Share name. **Required.** |
+| `Description` | string | Share description. Used only when the share is created. |
+| `Ensure` | string | `Absent` removes the share (the folder is kept). |
+| `Permissions` | array | `AccountName`, `Access` (`Full` / `FullControl`, `Change`, `Read`, `Custom`) and `Ensure`. |
+
+`Type` and `AdministrativeShare` appear in the sample file but are not used by the script.
+
+> ⚠ Windows gives **Everyone: Read** on every new share. Add `{ "AccountName": "Everyone", "Ensure": "Absent" }` to the share's `Permissions` if that is not what you want.
+
+If a share already exists but points to a different folder, the script warns and leaves it unchanged.
+
+### 6.8 `IISAppPools` — *array of object*
+
+| Property | Type | Description |
+|---|---|---|
+| `Name` | string | Pool name. **Required.** |
+| `Ensure` | string | `Absent` removes the pool. |
+| `ManagedRuntimeVersion` | string | `"v4.0"`, `"v2.0"` or `""` (No Managed Code). **Always specify this.** If omitted, the pool is set to No Managed Code. |
+| `ManagedPipelineMode` | string | `"Integrated"` or `"Classic"`. **Always specify this.** |
+| `Enable32BitAppOnWin64` | bool | Defaults to `false` when omitted. |
+| `IdentityName` | string | Service account for the pool. Applied only when it exactly equals the `-SvcAccount` value passed to the orchestrator (see [8.1](#81-application-pool-service-account)). |
+| `AdvancedSettings` | object | Any app pool property (see below). |
+
+**App pool `AdvancedSettings` key rules**
+
+1. The first letter is lowercased, so `StartMode` becomes `startMode`.
+2. A key **without** `/` is applied with `Set-ItemProperty IIS:\AppPools\<Name>`. Use dotted paths for nested elements: `processModel.idleTimeout`, `recycling.periodicRestart.time`, `cpu.limit`, `failure.rapidFailProtection`.
+3. A JSON **array** of objects is written as an IIS collection, replacing the existing collection:
+   ```json
+   "recycling.periodicRestart.schedule": [ { "value": "02:00:00" }, { "value": "15:00:00" } ]
+   ```
+4. A key **with** `/` is treated as a configuration path. It is split at the **last `.`** and filtered to this pool, e.g. `"system.applicationHost/applicationPools/add.autoStart": true`. Only attributes directly on the `<add>` element work this way. Use rule 2 for nested elements.
+
+Example:
+
+```json
+{
+  "Name": "Pool2",
+  "ManagedRuntimeVersion": "v4.0",
+  "ManagedPipelineMode": "Integrated",
+  "IdentityName": "#{SvcAccountDomain}#\\#{SvcAccountName}#",
+  "AdvancedSettings": {
+    "StartMode": "AlwaysRunning",
+    "QueueLength": 3000,
+    "ProcessModel.idleTimeout": "00:00:00",
+    "recycling.periodicRestart.time": "00:00:00",
+    "recycling.periodicRestart.schedule": [ { "value": "02:00:00" } ]
+  }
+}
+```
+
+### 6.9 `IISWebSites` — *array of object*
+
+| Property | Type | Description |
+|---|---|---|
+| `SiteName` | string | Site name. **Required.** |
+| `Ensure` | string | `Absent` removes the site. |
+| `ContentPath` | string | Physical path. **Required** for `Present`. Created if missing. |
+| `AppPool` | string | Application pool. It should be defined in `IISAppPools` or already exist. |
+| `Bindings` | array | `Protocol` (`http`/`https`), `Port` (int), `HostHeader` (string, optional). All bindings use IP `*`. |
+| `FailedRequestTracing` | object | `Enabled` (bool), `LogDirectory` (string), `MaxTraceFiles` (int). |
+| `AdvancedSettings` | object or array of objects | See below. |
+| `MachineKeys` | array | `{ "Section": "system.web/machineKey", "Property": "validationKey", "Value": "…" }`. You can usually use `AdvancedSettings` paths instead. |
+| `WebApps` | array | Nested applications (see below). |
+
+**Bindings:** missing bindings are **added**. Bindings that are not in the configuration are **not removed**. When a new site is created, the first binding's port and host header are used. Create sites with an `http` binding first: the protocol of that first binding is not applied at creation time (see [section 13](#13-known-limitations)). Certificates are **not** attached to `https` bindings.
+
+**Site `AdvancedSettings` key rules**
+
+1. The first letter is lowercased.
+2. `PhysicalPathCredential…` is rewritten to `virtualDirectoryDefaults.physicalPathCredential…`, and `PreloadEnabled` to `applicationDefaults.preloadEnabled`.
+3. A key **without** `/` is applied with `Set-ItemProperty IIS:\Sites\<SiteName>`. Examples: `logFile.directory`, `logFile.logFormat`, `limits.connectionTimeout`, `serverAutoStart`.
+4. A key **with** `/` is a configuration path applied **at the site's location** (`Set-WebConfigurationProperty -PSPath IIS:\ -Location <SiteName>`). It is split at the later of the last `.` or the last `/`:
+
+| Key | Section | Attribute |
+|---|---|---|
+| `system.webServer/security/authentication/anonymousAuthentication.enabled` | `system.webServer/security/authentication/anonymousAuthentication` | `enabled` |
+| `system.webServer/security/authentication/windowsAuthentication.enabled` | `…/windowsAuthentication` | `enabled` |
+| `system.web/machineKey/validationKey` | `system.web/machineKey` | `validationKey` |
+
+Common recipes:
+
+```json
+// Anonymous auth using the application pool identity
+"system.webServer/security/authentication/anonymousAuthentication.enabled": true,
+"system.webServer/security/authentication/anonymousAuthentication.userName": "",
+
+// Anonymous auth as a specific user (password: use a token, never a literal)
+"system.webServer/security/authentication/anonymousAuthentication.userName": "DOMAIN\\svc-anon",
+"system.webServer/security/authentication/anonymousAuthentication.password": "#{AnonUserPassword}#",
+
+// Site-specific machine key
+"system.web/machineKey/validation": "HMACSHA256",
+"system.web/machineKey/validationKey": "#{SubstMachineKeyValidationKey}#"
+```
+
+**`WebApps[]`**
+
+| Property | Type | Description |
+|---|---|---|
+| `Name` | string | Application path under the site, e.g. `api` → `/api`. |
+| `Ensure` | string | `Absent` removes the application. |
+| `ContentPath` | string | Physical path. Created if missing. |
+| `AppPool` | string | Application pool. |
+| `AdvancedSettings` | object or array | Same rules as for sites. Configuration paths apply at `<SiteName>/<Name>`, and other keys at `IIS:\Sites\<SiteName>\<Name>`. |
+| `MachineKeys` | array | Same as for sites. |
+
+`Bindings` on a web app are ignored, because applications inherit their site's bindings.
+
+### 6.10 `Hosts` — *array of object*
+
+| Property | Type | Description |
+|---|---|---|
+| `HostName` | string | **Required.** |
+| `IpAddress` | string | **Required for `Present`.** |
+| `Ensure` | string | `Absent` removes the name from every line it appears on. If a line has no names left, the line is removed. |
+
+If the host name already exists with a different IP, the whole line is rewritten with the new IP. Any other names on that line move with it.
+
+### 6.11 `EventLogs` — *object (dictionary)*
+
+The keys are event **source** names. The values are objects:
+
+| Property | Type | Description |
+|---|---|---|
+| `LogName` | string | Target log. Defaults to `Application`. A new log is created if needed. |
+| `Ensure` | string | `Absent` deletes the source. |
+| `EventId`, `Level` | — | Accepted but not used. |
+
+```json
+"EventLogs": {
+  "MyApp":        { "LogName": "Application" },
+  "MyApp.Worker": { "LogName": "MyAppLog" },
+  "LegacySource": { "Ensure": "Absent" }
+}
+```
+
+A source that is already registered to a different log is reported but not moved.
+
+### 6.12 `Certificates` — *array of object*
+
+**Install (`Present`)**
+
+| Property | Type | Description |
+|---|---|---|
+| `SecureFile` | string | PFX file name. It is read from `.\Certificates\<SecureFile>`. In the pipeline it is also the Azure DevOps secure file name. |
+| `PasswordKey` | string | Name of the **environment variable** that holds the PFX password. |
+| `ManageForAccount` | string | `Computer` → `LocalMachine\My`; `User` → `CurrentUser\My` of the account running the script. |
+| `ReadAccessAccounts` | array of string | Accounts given **Read** access to the private key. Machine store only. |
+| `Accounts` | object | Optional map of `account → "Read"` or `"FullControl"` for private-key access, applied with `icacls`. Machine store and CNG keys only. |
+
+**Remove (`Absent`)**
+
+| Property | Type | Description |
+|---|---|---|
+| `Thumbprint` | string | Thumbprint to remove. Spaces are stripped. |
+| `ManageForAccount` | string | Which store to remove it from. |
+| `Name` | string | A label only. |
+
+Private keys are imported as **exportable** and persisted to the machine key store.
+
+---
+
+## 7. Token substitution
+
+`Convert-Tokens.ps1` lets you keep one configuration file for all environments and keep secrets out of source control.
+
+```powershell
+.\Convert-Tokens.ps1 -TargetPath <file-or-folder> [-TokenPrefix '#{'] [-TokenSuffix '}#'] [-Values @{ Name = 'value' }]
+```
+
+- Every `#{Name}#` in the file (or in every file under a folder, recursively) is replaced. The value is looked up first in `-Values`, then in an environment variable called `Name`.
+- Tokens without a value are left in place with a warning. The script does **not** fail. Search the output for `Missing Value for Token`.
+- The file is **overwritten in place** and saved as UTF-8 with a BOM. Run it against a copy when working manually.
+- Values are inserted **as raw text and are not JSON-escaped**. A value containing `\` or `"` will produce invalid JSON or a different string. Keep values JSON-safe, or put a JSON escape in the template around the token, as the sample does with `"#{SvcAccountDomain}#\\#{SvcAccountName}#"`.
+
+Tokens used by the sample configuration:
+
+| Token | Purpose |
+|---|---|
+| `SubstGlobalMachineKeyValidationKey`, `SubstGlobalMachineKeyDecryptionKey` | Server-wide machine key |
+| `SubstMachineKeyValidationKey`, `SubstMachineKeyDecryptionKey` | Site-specific machine key |
+| `AbsentCertThumbprint_SomeOldCert` | Certificate to remove |
+| `SvcAccountDomain`, `SvcAccountName` | Service account, used for private-key access |
+
+---
+
+## 8. Secrets, service accounts and certificates
+
+### 8.1 Application pool service account
+
+The orchestrator takes one service account per run:
+
+```powershell
+.\Apply-DesiredStateConfiguration.ps1 -SvcAccount 'DOMAIN\svc-app' -SvcAccountPwd '<password>'
+```
+
+An app pool is given that identity (`SpecificUser`) only when its `IdentityName` exactly equals `-SvcAccount`. Pools without a matching `IdentityName` keep their current identity, which is `ApplicationPoolIdentity` for new pools. To use several different service accounts, run the orchestrator once per account, or extend the script (see the review document).
+
+### 8.2 Certificate files and passwords
+
+On each run the certificate step expects:
+
+1. A file `.\Certificates\<SecureFile>` relative to the working directory.
+2. An environment variable whose **name** is the certificate's `PasswordKey` and whose **value** is the PFX password.
+
+Manual example:
+
+```powershell
+New-Item .\Certificates -ItemType Directory -Force
+Copy-Item \\fileserver\certs\TheApp_Dev.pfx .\Certificates\
+$env:TheApp_Dev = Read-Host 'PFX password'   # PasswordKey = "TheApp_Dev"
+.\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.resolved.json
+Remove-Item .\Certificates -Recurse -Force
+Remove-Item Env:\TheApp_Dev
+```
+
+### 8.3 What must never be committed
+
+- PFX files. The `.gitignore` does not exclude `*.pfx` or `Certificates/` yet, so add them.
+- Real passwords or machine keys. Always use tokens. The sample file contains a literal anonymous-user password for illustration only.
+- Token-resolved copies of the configuration.
+
+---
+
+## 9. Azure DevOps pipeline integration
+
+> **Important:** read the "Pipeline" items in [section 13](#13-known-limitations) before using `Apply-DesiredStateConfiguration.yml`. As committed, it needs several corrections before it will run end to end.
+
+### 9.1 What the pipeline does
+
+| Stage / step | Action |
+|---|---|
+| **DeployArtifacts → Generate** | Copies the scripts and `MachineConfiguration.json` into a folder and publishes them as the pipeline artifact `Server DSC Scripts`. It publishes only on `refs/heads/main`. |
+| **Deploy** (deployment job, `rolling`, `maxParallel: 100%`) | Runs on **every VM** in environment `<environment>-<serverGroup>`: |
+| 1. Download artifact | Into `$(Pipeline.Workspace)/$(Build.DefinitionName)`. |
+| 2. Download secure files | For each certificate in this machine's block, looks up `SecureFile` in the project's Secure Files library through the REST API (using `System.AccessToken`) and saves it to `Certificates\`. |
+| 3. Replace tokens | Runs `Convert-Tokens.ps1` on the JSON. Values come from pipeline variables mapped to environment variables. |
+| 4. Apply | Runs the orchestrator with `-SvcAccount "$(SvcAccountDomain)\$(SvcAccountName)" -SvcAccountPwd "$(SvcAccountPwd)"`. |
+| 5. Clean up | Always deletes `Certificates\`. |
+
+### 9.2 Parameters
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `environment` | `Dev` | Selects the variable group and the ADO Environment. |
+| `serverGroup` | `internal` | Selects the variable group and the ADO Environment. |
+| `publishPath` | `$(Build.ArtifactStagingDirectory)/Publish` | Staging folder for the artifact. |
+
+### 9.3 One-time setup
+
+1. **Agent pool:** the build stage uses a self-hosted pool named `common`. Change `pool.name` to suit your setup.
+2. **Environments:** create one environment per `<environment>-<serverGroup>` pair, e.g. `Dev-internal`, `Prod-extranet`. Register each server as a *Virtual machine* resource by running the registration script from *Environments → Add resource → Virtual machines* on the server, in an elevated prompt. The agent service must run with local Administrator rights.
+3. **Variable groups** (*Pipelines → Library*):
+   - `ServiceAccounts<environment><serverGroup>`, e.g. `ServiceAccountsDevinternal`:
+     - `SvcAccountDomain`, `SvcAccountName`
+     - `SvcAccountPwd` (secret)
+     - `SubstMachineKeyValidationKey`, `SubstMachineKeyDecryptionKey` (secret)
+     - `SubstGlobalMachineKeyValidationKey`, `SubstGlobalMachineKeyDecryptionKey` (secret — see 9.4)
+     - one variable per certificate `PasswordKey`, e.g. `TheApp_Dev` (secret)
+   - `AbsentCertificate`: `AbsentCertThumbprint_<Name>` for each certificate to remove.
+   - Authorise both groups for the pipeline.
+4. **Secure files** (*Pipelines → Library → Secure files*): upload each PFX with the exact name used in `SecureFile`. The project's *Build Service* identity needs at least **Reader** on the secure file.
+5. **OAuth token:** the download step needs `System.AccessToken`. The YAML maps it explicitly. Make sure the project or organization setting *Limit job authorization scope* does not stop the build identity from reading the library.
+6. **Pipeline variables:** set `DevOpsProjectname` (and `buildDefinitionNmaeToDeploy` if you keep the `specific` download mode) to match your project.
+
+### 9.4 Secret variables and environment mapping
+
+Azure DevOps exposes **non-secret** variables to scripts as environment variables automatically. **Secret** variables are exposed only when they are mapped explicitly under the step's `env:` block. In practice:
+
+- Every secret token used in the JSON must be added to the `env:` block of the *Replace JSON configuration pipeline tokens* step. As committed, only the two `SubstMachineKey*` tokens are mapped.
+- Every secret certificate password must be added to the `env:` block of the *Apply Desired State Configuration* step, under the name used in `PasswordKey`.
+
+### 9.5 Running
+
+Queue the pipeline manually (`trigger: none`), choose `environment` and `serverGroup`, and approve any checks defined on the environment. Each VM in the environment runs the deployment and applies the configuration block whose `TargetMachineNames` matches its own name.
+
+---
+
+## 10. Integrating into on-premises server provisioning
+
+### 10.1 Where WinDSC fits
+
+WinDSC is the **post-build configuration** layer. It assumes something else has already delivered a domain-joined Windows Server with the right name and network settings:
+
+```
+┌──────────────────────┐   ┌───────────────────────┐   ┌──────────────────────────┐   ┌───────────────────┐
+│ 1. Build             │ → │ 2. Bootstrap          │ → │ 3. Configure (WinDSC)    │ → │ 4. Deploy apps    │
+│ VM template / WDS /  │   │ rename, domain join,  │   │ features, IIS, folders,  │   │ web deploy /      │
+│ SCCM / vSphere /     │   │ register ADO VM agent │   │ certs, hosts, event logs │   │ release pipeline  │
+│ Hyper-V / Packer     │   │ (or copy WinDSC)      │   │                          │   │                   │
+└──────────────────────┘   └───────────────────────┘   └──────────────────────────┘   └───────────────────┘
+```
+
+### 10.2 Recommended workflow (Azure DevOps)
+
+1. **Build** the server from your standard Windows Server image.
+2. **Bootstrap** it with your existing tooling (an unattend file, SCCM task sequence, vSphere customization spec, or a script):
+   - set the computer name and join the domain;
+   - run the ADO *Environment VM registration* script unattended, with a PAT that is scoped to agent registration and kept in your provisioning tool's secret store, adding tags such as `web` or `prod`.
+3. **Declare** the server: add its name to `TargetMachineNames` in the right configuration block, and commit through a pull request.
+4. **Configure:** queue the pipeline for that environment/server group. Because each server picks its own block, adding a server to an existing block is a one-line change.
+5. **Re-run** the pipeline whenever the configuration changes, and on a schedule if you want drift corrected regularly (add a `schedules:` trigger).
+
+### 10.3 Alternative: without Azure DevOps
+
+Any tool that can copy files and run an elevated command on the server can drive WinDSC, for example SCCM/MECM, Ansible (`win_shell`), PowerShell Remoting or a scheduled task. A minimal wrapper:
+
+```powershell
+# Run elevated on the target, from the WinDSC folder
+$ErrorActionPreference = 'Stop'
+Set-Location $PSScriptRoot
+Start-Transcript -Path "C:\ProgramData\WinDSC\Logs\$(Get-Date -f yyyyMMdd-HHmmss).log"
+try {
+    Copy-Item .\MachineConfiguration.json .\MachineConfiguration.resolved.json -Force
+    # Values from your secret store (e.g. SecretManagement, CyberArk, Vault)
+    $values = @{
+        SubstMachineKeyValidationKey = (Get-Secret WinDSC-ValKey -AsPlainText)
+        SubstMachineKeyDecryptionKey = (Get-Secret WinDSC-DecKey -AsPlainText)
+    }
+    .\Convert-Tokens.ps1 -TargetPath .\MachineConfiguration.resolved.json -Values $values
+    .\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.resolved.json
+}
+finally {
+    Remove-Item .\MachineConfiguration.resolved.json, .\Certificates -Recurse -Force -ErrorAction SilentlyContinue
+    Stop-Transcript
+}
+```
+
+### 10.4 Organising configuration
+
+- **One file per environment** (`Config\Dev.json`, `Config\Prod.json`), passed with `-ConfigurationPath`. Update the pipeline's copy step to include the `Config` folder.
+- **One block per server role** inside each file (web front-end, API, batch), with the servers of that role in `TargetMachineNames`.
+- **Use tokens** for anything that differs by environment or is secret.
+- **Review changes** through pull requests. An `Absent` entry, a `DisabledFeatures` entry or a directory removal can be destructive.
+
+### 10.5 Onboarding an existing server
+
+1. Run `Export-IISConfiguration.ps1 -SiteName <site> -AsJson -OutputFile site.json` (see [section 11](#11-exporting-an-existing-iis-site)).
+2. Translate the output into the WinDSC schema by hand. Keep only the settings you actually want to manage, and convert `BindingInformation` into `Protocol`/`Port`/`HostHeader`.
+3. Run WinDSC against a non-production copy of the server first and compare.
+
+---
+
+## 11. Exporting an existing IIS site
+
+```powershell
+.\Export-IISConfiguration.ps1 -SiteName "Site1"                                  # text dump to console
+.\Export-IISConfiguration.ps1 -SiteName "Site1" -OutputFile C:\temp\site1.txt     # text dump to file
+.\Export-IISConfiguration.ps1 -SiteName "Site1" -AsJson -OutputFile C:\temp\site1.json
+```
+
+The export covers the site, its first-level applications and the app pools they use. Treat the output as **a starting point, not a ready-to-apply configuration**:
+
+- Bindings are exported as `BindingInformation` (`IP:Port:Host`), not in the `Protocol/Port/HostHeader` form that `Ensure-Website.ps1` reads.
+- `AdvancedSettings` contains every attribute, including defaults and read-only values. Remove everything you do not intend to manage.
+- Virtual directories, nested applications more than one level deep, and authentication and other `system.webServer` sections are not exported.
+- The export may contain **credentials**, such as app pool or virtual directory passwords. Handle the output file as a secret.
+
+---
+
+## 12. Operations and troubleshooting
+
+### 12.1 Logging
+
+The scripts write to the console. Use `-Verbose` for per-resource detail, and `Start-Transcript` (or the pipeline log) to keep a record. Check for:
+
+- `WARNING:` lines. Most per-resource failures are warnings, not errors.
+- `Missing Value for Token`. An unresolved token was left in the configuration.
+- `No configuration found for machine`. The server name is not in any `TargetMachineNames`.
+
+### 12.2 Common problems
+
+| Symptom | Cause / fix |
+|---|---|
+| `The term '.\Ensure-…ps1' is not recognized` | The working directory is not the script folder. `cd` to it first. |
+| `Failed to parse JSON configuration file` | An unescaped `\` or `"` in a value, often introduced by a substituted token. Validate with `Get-Content file -Raw \| ConvertFrom-Json`. |
+| `Failed to set property 'X' … Check property spelling/casing!` | The property does not exist at that path. Check its name in `%windir%\System32\inetsrv\config\schema\IIS_schema.xml`, or with `Get-ItemProperty IIS:\Sites\<site> \| fl *`. |
+| App pool switched to *No Managed Code* | `ManagedRuntimeVersion` was omitted. Always set it. |
+| App pool identity not applied | `IdentityName` does not exactly match `-SvcAccount`, or `-SvcAccount` was not passed. |
+| `Certificate file not found` / `Cannot find path …\Certificates\…` | The PFX is not in `.\Certificates`, or the working directory is wrong. |
+| `Failed to resolve password variable` | The environment variable named by `PasswordKey` is not set in the process (see [9.4](#94-secret-variables-and-environment-mapping)). |
+| App pool fails to start with a logon failure after a pipeline run | The password reached the script altered: `-SvcAccountPwd` contains `$`, `` ` `` or `"`, which PowerShell interprets on the command line. |
+| Feature installed but not working | A reboot is pending. Check `Get-WindowsFeature` and restart. |
+
+### 12.3 Testing a configuration safely
+
+There is no `-WhatIf` mode. Test new configurations on a disposable VM or a snapshot first. A good first check is to run against a block that contains only the new resource.
+
+---
+
+## 13. Known limitations
+
+These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md` for details and suggested fixes.
+
+**Blocking**
+
+- Pipeline YAML: `Convert-Tokens.ps1` is not copied into the artifact; the `workingDirectory` variable uses invalid list syntax; `conditions:` should be `condition:`; and certificate passwords are never made available to the apply step.
+
+**Functional**
+
+- Sites are created with the first binding's port and host but always with protocol `http`. HTTPS certificate binding is not supported.
+- Bindings and NTFS rights not in the configuration are never removed. Resources are not fully declarative.
+- Omitting `ManagedRuntimeVersion`, `ManagedPipelineMode` or `Enable32BitAppOnWin64` on an app pool resets them to defaults.
+- Only one service account per run.
+- No `-WhatIf` or drift-report mode, no reboot handling, and no summary or exit code that reflects warnings.
+- Certificates are processed after websites.
+
+---
+
+## 14. Security considerations
+
+- **Run with the least exposure you can:** the scripts need local Administrator rights. Restrict who can edit the configuration repository and who can queue the pipeline, because a configuration change is effectively administrator code execution on every target server.
+- **Secrets on disk:** the token-resolved `MachineConfiguration.json` (machine keys, passwords) stays in the agent's work folder after a pipeline run. Delete it in the clean-up step, or restrict the folder's ACL.
+- **Secrets in process lists:** the service account password is passed on the command line, where other processes and command-line auditing can see it.
+- **Exportable private keys:** certificates are imported with the `Exportable` flag. Remove it unless you need to export keys.
+- **SMB defaults:** new shares grant `Everyone: Read` unless you revoke it.
+- **Destructive operations:** `Absent` directories are deleted recursively without any safety check, and disabled features are removed from disk with `-Remove`. Protect these through code review.
+- **Secure file download:** the pipeline reads secure files through the REST API with the build identity's token. This bypasses the per-pipeline *secure file authorisation* that the built-in `DownloadSecureFile@1` task enforces. Restrict library permissions accordingly.
+
+---
+
+## Appendix A: Complete example configuration
+
+```json
+[
+  {
+    "TargetMachineNames": ["WEB01", "WEB02"],
+    "TimeZone": "AUS Eastern Standard Time",
+    "EnabledFeatures": ["Web-Server", "Web-Asp-Net45", "Web-Scripting-Tools", "Web-Http-Tracing", "Web-Windows-Auth"],
+    "DisabledFeatures": ["Web-Dir-Browsing"],
+    "IISServerAdvancedSettings": [
+      {
+        "system.web/machineKey/validation": "HMACSHA256",
+        "system.web/machineKey/decryption": "AES",
+        "system.web/machineKey/validationKey": "#{SubstGlobalMachineKeyValidationKey}#",
+        "system.web/machineKey/decryptionKey": "#{SubstGlobalMachineKeyDecryptionKey}#"
+      }
+    ],
+    "Directories": [
+      {
+        "Path": "D:\\inetpub\\content\\shop",
+        "Permissions": [
+          { "AccountName": "IIS_IUSRS", "Access": "ReadAndExecute" },
+          { "AccountName": "IIS AppPool\\ShopPool", "Access": "Modify" }
+        ]
+      },
+      {
+        "Path": "D:\\Exports",
+        "Permissions": [ { "AccountName": "#{SvcAccountDomain}#\\#{SvcAccountName}#", "Access": "Modify" } ],
+        "Shares": [
+          {
+            "Name": "Exports",
+            "Description": "Shop export drop",
+            "Permissions": [
+              { "AccountName": "Everyone", "Ensure": "Absent" },
+              { "AccountName": "#{SvcAccountDomain}#\\#{SvcAccountName}#", "Access": "Change" }
+            ]
+          }
+        ]
+      }
+    ],
+    "IISAppPools": [
+      {
+        "Name": "ShopPool",
+        "ManagedRuntimeVersion": "v4.0",
+        "ManagedPipelineMode": "Integrated",
+        "Enable32BitAppOnWin64": false,
+        "IdentityName": "#{SvcAccountDomain}#\\#{SvcAccountName}#",
+        "AdvancedSettings": {
+          "StartMode": "AlwaysRunning",
+          "ProcessModel.idleTimeout": "00:00:00",
+          "recycling.periodicRestart.time": "00:00:00",
+          "recycling.periodicRestart.schedule": [ { "value": "03:00:00" } ]
+        }
+      }
+    ],
+    "IISWebSites": [
+      {
+        "SiteName": "Shop",
+        "ContentPath": "D:\\inetpub\\content\\shop",
+        "AppPool": "ShopPool",
+        "Bindings": [ { "Protocol": "http", "Port": 80, "HostHeader": "shop.corp.local" } ],
+        "FailedRequestTracing": { "Enabled": true, "LogDirectory": "D:\\inetpub\\logs\\FailedReqLogFiles", "MaxTraceFiles": 50 },
+        "AdvancedSettings": {
+          "PreloadEnabled": true,
+          "logFile.directory": "D:\\inetpub\\logs\\LogFiles",
+          "system.webServer/security/authentication/anonymousAuthentication.enabled": true,
+          "system.webServer/security/authentication/anonymousAuthentication.userName": "",
+          "system.webServer/security/authentication/windowsAuthentication.enabled": false
+        },
+        "WebApps": [
+          { "Name": "api", "ContentPath": "D:\\inetpub\\content\\shop-api", "AppPool": "ShopPool" }
+        ]
+      }
+    ],
+    "Hosts": [ { "HostName": "shop.corp.local", "IpAddress": "127.0.0.1" } ],
+    "EventLogs": { "Shop": { "LogName": "Application" } },
+    "Certificates": [
+      {
+        "SecureFile": "shop_corp_local.pfx",
+        "PasswordKey": "ShopPfxPassword",
+        "ManageForAccount": "Computer",
+        "ReadAccessAccounts": [ "#{SvcAccountDomain}#\\#{SvcAccountName}#" ]
+      }
+    ]
+  }
+]
+```
+
+## Appendix B: Resource ordering and dependency rules
+
+| Resource | Depends on | Satisfied because |
+|---|---|---|
+| IIS settings, pools, sites | `Web-Server`, `Web-Scripting-Tools` features | Features run first (0.5), and each IIS script imports `WebAdministration` again when it starts, so one run is normally enough. If a freshly installed IIS still needs a reboot, run again after restarting. |
+| Websites | App pools | Pools (2) run before sites (3). |
+| Websites | Content folders and ACLs | Directories (1) run before sites. Sites also create missing content folders themselves. |
+| App pool identity ACLs (`IIS AppPool\<name>`) | App pool exists | **Not satisfied:** directories run before pools. Run twice on first build, or grant `IIS_IUSRS` instead. |
+| Private-key ACLs | Certificate imported | Same step. |
+| HTTPS binding certificate | Certificate imported | **Not supported:** certificates run last and bindings are never given a certificate. |

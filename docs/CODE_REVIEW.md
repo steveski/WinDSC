@@ -1,0 +1,143 @@
+# WinDSC — Code Review: Bugs, Vulnerabilities and Improvements
+
+Reviewed: commit `46752c3` (`main`), 14 December 2026. All 14 tracked files were read in full. Every script was run through the PowerShell 5.1 parser, and the sample JSON was parsed. Items marked **(verified)** were reproduced on Windows PowerShell 5.1. The others come from reading the code.
+
+Severity: **Critical**: broken or unsafe now · **High**: wrong result or significant exposure in normal use · **Medium**: wrong result in specific cases · **Low**: robustness or quality.
+
+---
+
+## 1. Bugs
+
+### Critical
+
+| # | Location | Issue | Fix |
+|---|---|---|---|
+| B1 | `Ensure-Directory.ps1:136, 195, 208` | ✅ **Fixed.** **Parse error (verified).** In `"…for $acc: $_"`, PowerShell reads `$acc:` as a scope-qualified variable, so the whole script fails to load. Any configuration that includes `Directories` (the sample does) stops the run at step 1, before app pools, sites, hosts, event logs and certificates. | Use `"${acc}: $_"` in all three places. |
+| B2 | `Apply-DesiredStateConfiguration.yml:44-47` | `Convert-Tokens.ps1` is **not copied** into the artifact, but the Deploy stage runs `$(workingDirectory)/Convert-Tokens.ps1`. | Add `Copy-Item …/Convert-Tokens.ps1`, or copy `*.ps1`. |
+| B3 | `Apply-DesiredStateConfiguration.yml:59` | `- workingDirectory: '…'` is not valid syntax in a variables **list**, which accepts only `name`/`value`, `group` or `template`. The pipeline fails validation. | `- name: workingDirectory` / `value: '$(Pipeline.Workspace)/$(Build.DefinitionName)'`. |
+| B4 | `Apply-DesiredStateConfiguration.yml:65` | `conditions: succeeded()` is not a valid key on a deployment job; the key is `condition`. | Rename it, or remove it, since `succeeded()` is the default. |
+| B5 | `Apply-DesiredStateConfiguration.yml:131-135` + `Ensure-Certs.ps1:56` | **Certificate passwords never reach the apply step.** The logging command emits the literal text `$(TheApp_Dev)` as the new value **(verified)**. Logging commands are not macro-expanded, and secret variables are never auto-exported to later steps' environments. The apply step has no `env:` mapping for it either. Result: `Failed to resolve password variable` and every certificate is skipped. If the group variable is non-secret, this setvariable call *replaces* it with the literal text. | Delete the setvariable call. Map each password on the apply step: `env: { TheApp_Dev: $(TheApp_Dev) }`. Or better, pass passwords explicitly (see I3). |
+| B6 | `Apply-DesiredStateConfiguration.yml:101-112` | `Absent` certificate entries have no `SecureFile`. The download loop still runs for them with `namePattern=` (empty), takes the **first secure file in the project**, and writes it to `Join-Path Certificates ''` (the folder itself), which fails. With `$ErrorActionPreference = 'Stop'`, the sample configuration breaks this step. | `if ($cert.Ensure -eq 'Absent' -or -not $cert.SecureFile) { continue }`. |
+
+### High
+
+| # | Location | Issue | Fix |
+|---|---|---|---|
+| B7 | `Ensure-AppPool.ps1:54-70` | Basic properties are compared with `-ne` against values that may be missing. If `ManagedRuntimeVersion` is omitted, it is set to `$null`, which turns the pool into **No Managed Code** without warning. If `Enable32BitAppOnWin64` is omitted (it is in no example), it is rewritten on every run. `ManagedPipelineMode` behaves the same way. | Only compare and set a property when `$Config.PSObject.Properties[...]` exists. |
+| B8 | `Ensure-Website.ps1:124-132` | When a site is created, `$protocol` is calculated but **never used**. `New-Website` always creates an `http` binding, so a site whose first binding is `https:443` gets `http:443`. The bindings loop then adds `https:443`, leaving two bindings on one port. | Create the site with `-Port` and then add the bindings explicitly, or use `New-Website … -Ssl` when the protocol is `https`. |
+| B9 | `Ensure-Certs.ps1:52-53` | `Resolve-Path` on a missing file throws. With the inherited `Stop` preference, that **ends the whole run**. The friendly `Test-Path` check on line 63 can never be reached. | Run `Test-Path` before `Resolve-Path`, or use `Join-Path $PSScriptRoot …` without resolving. |
+| B10 | `Ensure-Certs.ps1:146-174` | The `Accounts` block runs for **every** certificate, even when `Accounts` is absent. It throws unless the key is a CNG RSA key under the hard-coded `C:\ProgramData\Microsoft\Crypto\Keys`. On Windows PowerShell 5.1, `X509Certificate2` usually imports PFXs into a CAPI CSP (`RSACryptoServiceProvider` has no `.Key`), and ECDSA certificates have no RSA key at all. Both cases throw, the `catch` turns it into `Write-Error`, and the run ends after the certificate was actually installed. The `ReadAccessAccounts` block (110-144) fails on the same CAPI keys, but only with a warning. | Wrap it in `if ($cert.Accounts)`. Resolve the key file for both CAPI (`$rsa.CspKeyContainerInfo.UniqueKeyContainerName` → `RSA\MachineKeys`) and CNG. Use `$env:ProgramData`. Merge the two ACL paths into one. |
+| B11 | `Ensure-Directory.ps1:93-96` | **(verified)** For `Absent`, `$acc` goes into a regex without escaping. `Domain\OldUser` throws `Unrecognized escape sequence \O`, which ends the run (this is the sample configuration). | `[regex]::Escape($acc)`, or compare `.Split('\')[-1]`. |
+| B12 | `Ensure-Directory.ps1:55, 66, 77` | **(verified)** `-band (-not [FileAttributes]::X)` evaluates to `-band $false`, which is `0`, so clearing *one* attribute tries to clear **all** of them. | Use `-band -bnot [FileAttributes]::X`. |
+| B13 | Pipeline + `Convert-Tokens.ps1` | Secret tokens resolve only when they are mapped in `env:`. `SubstGlobalMachineKey*` (used by the sample) and any future secret tokens are not mapped. They stay as `#{…}#`, the step only warns, and IIS is then given the literal text as a machine key (also a warning). The run reports success. | Add a `-FailOnMissing` switch to Convert-Tokens and use it in the pipeline. Map every secret. |
+| B14 | `Ensure-Hosts.ps1:86` | For `Present` without `IpAddress` where the host already exists, `$lineIp -ne $null` is true, so the line is rewritten **without an IP** (`\tsite1.local`), which corrupts the hosts file. | Check that `IpAddress` exists (and is a valid IP) before processing. |
+| B15 | `Ensure-AppPool.ps1:115-121` | Configuration-path keys split only at the last `.`, and `[@name='pool']` is attached to the *last* path element. `…/add/processModel.idleTimeout` becomes `processModel[@name='Pool']`, which matches nothing. The site version was fixed in `46752c3`, but this one was not. | Use the same split logic as `Ensure-Website.ps1`, and put the predicate on the `add` element. |
+
+### Medium
+
+| # | Location | Issue |
+|---|---|---|
+| B16 | All scripts | Helpers are called as `.\Ensure-*.ps1`, and certificates are read from `.\Certificates`. Running the script from any other folder fails. Use `& (Join-Path $PSScriptRoot 'Ensure-…ps1')`. |
+| B17 | `Apply-DesiredStateConfiguration.ps1` | Exit status does not reflect the result. Per-resource failures are warnings, so the pipeline step is green even when nothing was applied. Some failures end the run (B9–B11, time zone, event log), while near-identical ones only warn. Error handling is inconsistent. |
+| B18 | `Ensure-Website.ps1:189-219` | Binding reconciliation does the comparison work, but the removal is commented out, so the loop is dead code. Readme claims that extra bindings are removed. |
+| B19 | `Ensure-Website.ps1:100, 102` | `Set-MachineKeys` logs `$appName`, which is undefined at site level. It also passes the `IIS:\Sites\…` provider path as `-PSPath` without `-Location`, so the target is ambiguous. `MachineKeys` is undocumented and overlaps with `AdvancedSettings`. |
+| B20 | `Ensure-Directory.ps1:131-142` | `AddAccessRule` + `Set-Acl` run on every apply, so `$aclChanged` is always true. `Set-Acl` also re-writes the owner and can fail with *"The security identifier is not allowed to be the owner"*. Compare the existing rules first, and write with `(Get-Item $path).SetAccessControl($acl)` only when something actually changed. |
+| B21 | `Ensure-AppPool.ps1:137-141` | The identity and password are rewritten on **every** run, even when nothing changed. A configuration change to `processModel` can recycle the pool. Only one service account is supported per run. |
+| B22 | `Ensure-Website.ps1:56` | Global settings are written to `MACHINE/WEBROOT`, which is the root `web.config` for the **bitness of the running PowerShell** only (Framework64). Pools with `enable32BitAppOnWin64` read `Framework\v4.0.30319\Config\web.config` and do not get the machine key. |
+| B23 | `Convert-Tokens.ps1:84` | Values are inserted without JSON escaping, so a `\` or `"` in a secret corrupts the JSON. Values are written back as UTF-8 with a BOM, which is fine for `ConvertFrom-Json` but surprises other tools. |
+| B24 | Pipeline `:45` and `:50` | The artifact is published only on `main`, but Deploy always runs, so a run from any other branch fails at download. `DownloadPipelineArtifact` with `buildType: specific` + empty `definition` is fragile. For the same run, use `buildType: 'current'` (deployment jobs also auto-download). Check `PublishPipelineArtifact@2`: the published task version is `@1`. |
+| B25 | `Export-IISConfiguration.ps1` | The output does not round-trip. Bindings are written as `BindingInformation`, only first-level applications are included, virtual directories are missed, and every default and read-only attribute is dumped. |
+| B26 | Orchestrator ordering | Directories run before app pools, so ACLs for `IIS AppPool\<pool>` fail on a first build. Certificates run after sites, so a certificate binding (if added) could not be satisfied in one pass. |
+
+### Low
+
+- `Readme.md` and the orchestrator's help text name the old `Apply-IISConfiguration.ps1`. `Ensure-AppPool.ps1` refers to a `AdvancancedSettings` typo that is not handled. The variable name `buildDefinitionNmaeToDeploy` is misspelled.
+- `Ensure-Certs.ps1`: `$store.Close()` is not in `finally`, so a handle can leak on error. There are 15 lines of commented-out dead code. The script has no comment-based help.
+- `Ensure-Server-Features.ps1` does not report or handle `RestartNeeded`.
+- `IIS:\…` paths use `-Path`, not `-LiteralPath`, so site or pool names containing `[` `]` break.
+- `.gitignore` is the Visual Studio template. It does not exclude `*.pfx`, `Certificates/` or `*.resolved.json`.
+- `EventId` and `Level` in the event log configuration are accepted and ignored.
+- `Type` and `AdministrativeShare` on shares are ignored.
+- The sample web app reuses the site's name (`Site1`) and has `Bindings` that are ignored.
+
+---
+
+## 2. Vulnerabilities
+
+| # | Severity | Location | Issue | Recommendation |
+|---|---|---|---|---|
+| V1 | **Critical** | `Ensure-AppPool.ps1:139` | ✅ **Fixed.** `Write-Host "… $SvcAccount - $SvcAccountPwd …"` **prints the service account password** to the console, transcripts and the pipeline log. ADO masking applies only to exact matches of registered secrets, so this leaks for manual runs and other orchestrators, and in ADO whenever the value is transformed. | Remove the password from the message. |
+| V2 | High | Pipeline `:150-152`, orchestrator params | The password is passed **on the command line** as `[string]`. It is visible to any process on the host (`Win32_Process.CommandLine`) and recorded by command-line auditing (event 4688 / Sysmon 1). The PowerShell@2 wrapper also expands it: `$`, `` ` `` and `"` alter or break it. | Pass the password through the step's `env:` and read it from `$env:` inside the script, or use a `[pscredential]`/`SecureString`. |
+| V3 | High | Pipeline Deploy stage | The **token-resolved `MachineConfiguration.json`** (machine keys, anonymous-user passwords) stays in `$(Pipeline.Workspace)` on every server after the run. Only `Certificates\` is cleaned up. | Delete it in the `always()` clean-up step, or resolve it into a temporary file with a restricted ACL. |
+| V4 | High | `MachineConfiguration.json:119` | A literal password (`"SuperSecret123!"`) is committed in the sample. Even as an example, it teaches people to put real passwords there, and it stays in git history. | Replace it with `#{AnonUserPassword}#`. Add a secret-scanning check (e.g. gitleaks) to CI. |
+| V5 | Medium | `Ensure-Certs.ps1:84` | Private keys are imported with `X509KeyStorageFlags::Exportable`, so anyone with admin or key-read rights can export them. | Leave out `Exportable` by default and make it an opt-in setting per certificate. |
+| V6 | Medium | Pipeline `:92-124` | Secure files are fetched through the REST API with `System.AccessToken`. This bypasses the secure file **pipeline authorisation** that `DownloadSecureFile@1` enforces, so any pipeline running as the project build identity can read any PFX the identity can see. | Use `DownloadSecureFile@1`, one task per certificate (you can generate them with a template `each` loop over a parameter). |
+| V7 | Medium | `Ensure-Directory.ps1:176` | `New-SmbShare` without `-FullAccess/-ChangeAccess/-ReadAccess` grants **Everyone: Read**. Configured permissions are only *added* to that. | Create shares with explicit access, and revoke `Everyone` unless it is listed. |
+| V8 | Medium | `Ensure-Directory.ps1:30-34` | `Ensure: Absent` runs `Remove-Item -Recurse -Force` on any path, including a token that resolved badly or a typo such as `C:\` or `C:\Windows`. | Refuse drive roots and system folders, require an extra `"Force": true`, or move the folder to a quarantine location. |
+| V9 | Medium | Model-wide | Whoever can change the JSON (or a variable group) gets **administrator code execution on every target**, through IIS properties, ACLs, hosts entries and feature removal. There are no `-WhatIf`, no approvals in the YAML and no schema validation. | Branch protection plus required reviewers on the config. ADO *Environment* approvals and checks. JSON Schema validation in the build stage. A plan/what-if mode (I1). |
+| V10 | Low | `Export-IISConfiguration.ps1` | Exports every attribute, which can include decrypted `processModel.password` and virtual-directory credentials, and writes them to the console and a plain file. | Remove attributes named `password` and mark the output as sensitive. |
+| V11 | Low | `Ensure-Hosts.ps1` | Hosts entries are written without validating IP or host name, and the file is not backed up. A bad value can redirect traffic. | Validate with `[ipaddress]::TryParse` and a host name regex, and keep a `hosts.bak`. |
+| V12 | Low | `Ensure-Server-Features.ps1:60` | `Uninstall-WindowsFeature -Remove` deletes the payload, which turns a reversible configuration choice into a permanent one. | Make `-Remove` opt-in. |
+
+---
+
+## 3. Improvement opportunities
+
+Ordered by value for effort.
+
+### I1. Plan / WhatIf mode and a result summary
+Add `[CmdletBinding(SupportsShouldProcess)]` to every script and wrap each change in `$PSCmdlet.ShouldProcess()`. Count *changed / unchanged / failed* for each resource, print a summary table, and `exit 1` if anything failed. This gives a safe "plan" (`-WhatIf`), a meaningful pipeline status, and drift reporting from scheduled runs.
+
+### I2. Turn the scripts into a module with a resource interface
+Combine the `Ensure-*.ps1` files into a `WinDSC` module where each resource has `Test-` and `Set-` functions. This removes four copies of `Convert-ToHashtable` and three copies of the advanced-settings loop in `Ensure-Website.ps1`. It also gives one shared implementation of the configuration-path key split (which would have prevented B15), path handling based on `$PSScriptRoot` (B16), and one error-handling policy (B17).
+
+### I3. Proper secrets handling
+- Remove `-SvcAccount`/`-SvcAccountPwd`. Make `IdentityName` + `PasswordKey` a **per-pool** setting resolved from the environment or the PowerShell **SecretManagement** module. This supports more than one service account and keeps secrets off the command line.
+- Write the resolved configuration to memory only: resolve tokens in the orchestrator after `ConvertFrom-Json`, on each string value, which also fixes JSON escaping (B23), instead of rewriting the file.
+- Fail on unresolved tokens.
+
+### I4. JSON Schema and validation
+Publish `MachineConfiguration.schema.json` and reference it with `"$schema"` so editors such as VS Code give autocompletion. Validate it in the build stage (`Test-Json -Schema` in PS 7 on the build agent). Also check before applying: duplicate machine names across blocks, sites pointing to pools that are not defined, and `Absent` entries without identifiers.
+
+### I5. Complete the IIS model
+- HTTPS bindings with `CertificateThumbprint`/`CertificateSubject`, `SslFlags` (SNI), and `IPAddress`. Process certificates **before** sites.
+- Optional strict mode for bindings (`"RemoveUnlisted": true`) that uses the existing dead code.
+- Virtual directories, per-site `system.webServer` sections (rewrite, headers, `requestFiltering`), and app-pool-level `IdentityType` (`ApplicationPoolIdentity`, `NetworkService`).
+- Make the export round-trip: write bindings as `Protocol/Port/HostHeader` and write only attributes that differ from the schema defaults.
+
+### I6. Declarative ACLs
+Support `"Purge": true` or `"Exact": true` on a folder's `Permissions`, so explicit rules not listed are removed, along with an option to disable inheritance. Compare before writing so `Set-Acl` runs only when something changed.
+
+### I7. Reboots and ordering
+Collect `RestartNeeded` from feature changes, report it, and optionally reboot (`-AllowReboot`) or set a pipeline variable. Reorder: Features → Certificates → App pools → Directories → Sites → the rest. Alternatively, build a small dependency graph.
+
+### I8. Testing and CI
+- **PSScriptAnalyzer** in the build stage. It would have caught B1 at once.
+- **Pester** unit tests with mocked `WebAdministration` and `SmbShare` cmdlets for key parsing, binding diffing and hosts-file rewriting. Pure-function tests need no IIS.
+- Integration tests on a disposable Windows Server agent: apply the sample configuration twice, and assert *zero changes* on the second run (an idempotency test).
+
+### I9. Pipeline hardening
+- Fix B2–B6 and B24.
+- Use `DownloadSecureFile@1` (V6), environment approvals and checks, and `maxParallel` below 100% for production, so a bad configuration does not hit every server at once.
+- Clean up the resolved JSON (V3).
+- Add a `schedules:` trigger to the pipeline for regular drift correction.
+- Keep each environment's JSON in a `Config\` folder and choose it by parameter.
+
+### I10. Machine targeting
+Allow matching by wildcard or regex (`WEB*`), by ADO environment tag, or by a `Roles` property with a separate `Machines → Roles` map. Lists of individual names grow hard to maintain once you have more than a few servers.
+
+### I11. Observability
+Use `Start-Transcript` to a fixed folder (`C:\ProgramData\WinDSC\Logs`), write a summary event to the Windows Event Log (the event log support already exists), and optionally write a JSON run report as a pipeline artifact.
+
+### I12. Documentation and repository hygiene
+Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add a `CHANGELOG`, version tags and a LICENSE. Replace the Visual Studio `.gitignore` with a PowerShell-specific one that excludes certificates and resolved configuration files.
+
+---
+
+## 4. Suggested fix order
+
+1. ~~**V1, B1**~~ — done.
+2. **B2–B6, B13, V2, V3** — make the pipeline work and keep secrets out of logs, command lines and disk.
+3. **B7–B12, B14, B15** — correctness fixes for app pools, sites, certificates, ACLs and hosts.
+4. **I8 (ScriptAnalyzer + Pester)** — stop regressions.
+5. **I1, I3, I4, I5** — feature work.
