@@ -245,6 +245,44 @@ function Resolve-WinDSCToken {
     return $Value
 }
 
+# Says why a folder must never be deleted, or returns $null if it may be. Refused: drive
+# and network share roots, Windows and everything in it, Program Files, ProgramData,
+# the Users folder, the current user's profile, the WinDSC scripts folder, and any
+# folder that contains one of them (review V8).
+function Test-WinDSCProtectedPath {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    } catch {
+        return "'$Path' is not a valid path"
+    }
+
+    if ($full -match '^[A-Za-z]:$') { return 'it is a drive root' }
+    if ($full -match '^\\\\[^\\]+(\\[^\\]+)?$') { return 'it is the root of a network share' }
+
+    $windows = "$env:SystemRoot".TrimEnd('\')
+    if ($windows -and $full.StartsWith("$windows\", [System.StringComparison]::OrdinalIgnoreCase)) {
+        return "it is inside $windows"
+    }
+
+    $protected = @(
+        $env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432, $env:ProgramData,
+        (Join-Path $env:SystemDrive 'Users'), $env:USERPROFILE, $PSScriptRoot
+    ) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+
+    foreach ($folder in $protected) {
+        if ($full -ieq $folder) { return "it is a protected folder ($folder)" }
+        if ($folder.StartsWith("$full\", [System.StringComparison]::OrdinalIgnoreCase)) { return "it contains the protected folder $folder" }
+    }
+    return $null
+}
+
 # Splits an IIS configuration path such as
 #   system.webServer/security/authentication/anonymousAuthentication.enabled
 # into the filter (everything before the last '.' or '/') and the property name.

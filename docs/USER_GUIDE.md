@@ -79,6 +79,10 @@ Despite the name, WinDSC does **not** use the PowerShell Desired State Configura
 | `Ensure-EventLog.ps1` | Creates or removes Event Log sources. |
 | `Ensure-Certs.ps1` | Imports PFX certificates and grants private-key access, or removes certificates by thumbprint. |
 | `WinDSC.Common.ps1` | Shared helpers used by all the scripts: per-resource results for the run summary, secret lookup and token resolution, and setting an IIS property only when it differs. Must be deployed with the other scripts. |
+| `WinDSC.Validation.ps1` | Validates a configuration before it is applied (see [4.4](#44-validation-before-anything-is-applied)). Must be deployed with the other scripts. |
+| `MachineConfiguration.schema.json` | JSON Schema of the configuration file. Gives completion and checks in editors, and is read by the validation. Must be deployed with the scripts. |
+| `Test-MachineConfiguration.ps1` | Checks a configuration file without applying it, for the build or after editing. |
+| `.vscode\settings.json` | Links the schema to `MachineConfiguration*.json` and `Config\*.json` in Visual Studio Code. |
 | `Convert-Tokens.ps1` | Optional. Replaces `#{Token}#` placeholders **in a file** (or a folder of files). The orchestrator does not need it; see [7.2](#72-convert-tokensps1). |
 | `Export-IISConfiguration.ps1` | Reads an existing IIS site, its applications and its pools, and writes them out as text or as JSON in roughly the WinDSC schema. |
 | `Apply-DesiredStateConfiguration.yml` | Azure DevOps YAML pipeline that packages the scripts, deploys them to an environment of registered VMs, downloads certificates and runs the orchestrator. |
@@ -120,6 +124,7 @@ Despite the name, WinDSC does **not** use the PowerShell Desired State Configura
 Apply-DesiredStateConfiguration.ps1
  ├─ Load and parse the JSON file (stop on failure)
  ├─ Resolve #{Name}# tokens in this machine's blocks, in memory (stop if any has no value)
+ ├─ Validate this machine's blocks (stop on any error; show warnings)
  ├─ Import WebAdministration
  └─ For EACH configuration block whose TargetMachineNames contains $env:COMPUTERNAME:
       0.   TimeZone                    (inline)
@@ -196,6 +201,46 @@ Use `-ResultPath <file>` to also write the results as JSON, for example to keep 
 - The time zone, features, ACLs, shares, hosts entries, event sources and certificates all honour `-WhatIf`.
 - Every token must still have a value: a `-WhatIf` run with a missing token stops before anything is compared.
 
+### 4.4 Validation before anything is applied
+
+After resolving the tokens, the orchestrator checks the blocks for this machine. If it finds any **error**, it lists them and exits with code 1 **before changing anything**. **Warnings** are shown and the run continues.
+
+```
+  [0].Directories[1].Permissions[0].Access: 'Reed' is not valid; use one or more of: FullControl, Modify, ReadAndExecute, Read, Write
+  [0].IISWebSites[0]: is missing the required property 'ContentPath'
+Apply-DesiredStateConfiguration.ps1 : The configuration for WEB01 in .\MachineConfiguration.json has 2 error(s), listed above, so nothing was applied.
+```
+
+Each issue gives its place in the file: `[0]` is the first block, `.IISWebSites[0]` the first site in it.
+
+| Check | Severity |
+|---|---|
+| Structure, against `MachineConfiguration.schema.json`: property types, required properties (including those required only for `Present`, such as a site's `ContentPath`, or only for `Absent`, such as a certificate's `Thumbprint`), allowed values, port numbers | Error |
+| A property the schema does not know: it is ignored, and usually misspelt (`ContentPth`, `AppPol`) | Warning |
+| NTFS `Access`, `Inheritance` and `Propagation` values; hosts IP addresses; folder paths that are not absolute | Error |
+| `Ensure: Absent` on a folder that must never be deleted: a drive or share root, anything in the Windows folder, Program Files, ProgramData, the Users folder, a user profile, the WinDSC scripts folder, or a folder containing one of these | Error |
+| A server-wide setting without `/`; an app pool configuration path outside `system.applicationHost/applicationPools/add` | Error |
+| The same pool, site, folder, hosts entry, binding, application or certificate twice in one block | Error |
+| The same resource in two blocks for the same machine (allowed: the later block wins) | Warning |
+| A site or application using a pool that the configuration removes | Error |
+| A site or application using a pool that is not in `IISAppPools` (other than `DefaultAppPool`): it must already exist | Warning |
+| The same binding (protocol, host and port) on two sites of one machine | Error |
+| An app pool account without `PasswordKey` | Warning |
+
+Allowed values are matched without regard to case, as the scripts do (`"absent"` is accepted). Keys starting with `_` are ignored everywhere, so they can hold comments: `"_comment": "front-end servers"`.
+
+To check a file **without applying it**, for example after editing it or in a build:
+
+```powershell
+.\Test-MachineConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.json          # every block, every machine
+.\Test-MachineConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.json -MachineName WEB01
+.\Test-MachineConfiguration.ps1 -WarningsAsErrors                                         # stop on warnings too
+```
+
+It exits 1 if there are errors. It needs no administrator rights and does not resolve tokens: a value that still holds a `#{Name}#` token is not checked against the allowed values. The same checks then run again on the server, after the tokens are resolved.
+
+If the validation reports a problem you are sure is wrong, `-SkipValidation` applies the configuration without it. Please report the case so the schema or rule can be fixed.
+
 ---
 
 ## 5. Quick start (manual run)
@@ -205,7 +250,7 @@ Use `-ResultPath <file>` to also write the results as JSON, for example to keep 
    ```powershell
    Get-ChildItem C:\WinDSC -Recurse | Unblock-File
    ```
-3. Edit `MachineConfiguration.json`. Add the server's `COMPUTERNAME` to `TargetMachineNames` and remove resources you do not need.
+3. Edit `MachineConfiguration.json`. Add the server's `COMPUTERNAME` to `TargetMachineNames` and remove resources you do not need. In Visual Studio Code, the schema gives completion and marks mistakes as you type. Check the file with `.\Test-MachineConfiguration.ps1` (see [4.4](#44-validation-before-anything-is-applied)).
 4. Supply the token values, app pool passwords and certificate passwords as environment variables in the same session (see sections [7](#7-token-substitution) and [8](#8-secrets-service-accounts-and-certificates)), or store them with SecretManagement:
    ```powershell
    $env:SubstMachineKeyValidationKey = '<128 hex chars>'
@@ -240,6 +285,8 @@ Every key in a block is optional except `TargetMachineNames`. A key that is omit
 
 Escape backslashes in JSON strings: `"c:\\inetpub\\site1"`, `"DOMAIN\\user"`.
 
+The structure is described by `MachineConfiguration.schema.json`. Visual Studio Code uses it for completion, hover help and error marks in files named `MachineConfiguration*.json` or `Config\*.json` (set in `.vscode\settings.json`; add your own file names there). Other editors that support JSON Schema can be pointed at the same file. Keys starting with `_` are ignored, so you can use them for comments.
+
 ### 6.2 The `Ensure` property
 
 Supported on: app pools, websites, web apps, directories, NTFS permissions, shares, share permissions, hosts entries, event log sources and certificates.
@@ -249,7 +296,7 @@ Supported on: app pools, websites, web apps, directories, NTFS permissions, shar
 | `"Present"` (default) | Create the resource if missing and update it to match. |
 | `"Absent"` | Remove the resource if it exists. Only the identifying property is needed (`Name`, `SiteName`, `Path`, `HostName`, `AccountName`, `Thumbprint`). |
 
-> ⚠ `Absent` is destructive. A directory with `"Ensure": "Absent"` is deleted **recursively, with all its contents**. A website with `Absent` is removed from IIS, but its content folder is left on disk.
+> ⚠ `Absent` is destructive. A directory with `"Ensure": "Absent"` is deleted **recursively, with all its contents**. Drive roots, system folders and the folders that contain them are refused (see [4.4](#44-validation-before-anything-is-applied)), but any other folder is deleted. A website with `Absent` is removed from IIS, but its content folder is left on disk.
 
 ### 6.3 `TargetMachineNames` — *array of string, required*
 
@@ -303,7 +350,7 @@ Keys without `/` are skipped and reported as `Failed`.
 
 | Property | Type | Description |
 |---|---|---|
-| `Path` | string | Absolute folder path. **Required.** Created if missing, including parent folders. |
+| `Path` | string | Absolute folder path (`D:\\Sites\\Shop` or `\\\\server\\share\\folder`). **Required.** Created if missing, including parent folders. |
 | `Ensure` | string | `Absent` deletes the folder **recursively**. |
 | `Attributes` | object | `ReadOnly`, `Hidden`, `System` (bool). Omitted keys are not changed. |
 | `Permissions` | array | NTFS access rules (see below). |
@@ -607,11 +654,12 @@ Remove-Item Env:\TheApp_Dev
 | Stage / step | Action |
 |---|---|
 | **DeployArtifacts → Generate: tests** | Downloads Pester 5 and PSScriptAnalyzer into the agent's temp folder, runs `tests\Invoke-Tests.ps1`, and publishes the results to the run's *Tests* tab. Any failure stops the build, so nothing is deployed. |
-| **DeployArtifacts → Generate: package** | Copies the scripts and `MachineConfiguration.json` into a folder and publishes them as the pipeline artifact `Server DSC Scripts`. It publishes only on `refs/heads/main`. |
+| **DeployArtifacts → Generate: validate** | Runs `Test-MachineConfiguration.ps1` on `MachineConfiguration.json`. An error stops the build, so an invalid configuration never reaches a server. |
+| **DeployArtifacts → Generate: package** | Copies the scripts, the schema and `MachineConfiguration.json` into a folder and publishes them as the pipeline artifact `Server DSC Scripts`. It publishes only on `refs/heads/main`. |
 | **Deploy** (deployment job, `rolling`, `maxParallel: 100%`) | Runs on **every VM** in environment `<environment>-<serverGroup>`: |
 | 1. Download artifact | Into `$(Pipeline.Workspace)/$(Build.DefinitionName)`. |
 | 2. Download secure files | For each certificate in this machine's block, looks up `SecureFile` in the project's Secure Files library through the REST API (using `System.AccessToken`) and saves it to `Certificates\`. |
-| 3. Apply | Runs the orchestrator, which resolves the tokens in memory. Token values, app pool passwords and certificate passwords come from pipeline variables, passed through the step's `env:` block, never on the command line. The step fails if a token has no value or any resource fails (exit code 1). The log ends with the summary. |
+| 3. Apply | Runs the orchestrator, which resolves the tokens in memory. Token values, app pool passwords and certificate passwords come from pipeline variables, passed through the step's `env:` block, never on the command line. The step fails if a token has no value, the configuration is not valid, or any resource fails (exit code 1). The log ends with the summary. |
 | 4. Clean up | Always deletes `Certificates\` and the downloaded `MachineConfiguration.json` (which holds no secrets). |
 
 ### 9.2 Parameters
@@ -711,6 +759,7 @@ finally {
 - **One block per server role** inside each file (web front-end, API, batch), with the servers of that role in `TargetMachineNames`.
 - **Use tokens** for anything that differs by environment or is secret.
 - **Review changes** through pull requests. An `Absent` entry, a `DisabledFeatures` entry or a directory removal can be destructive.
+- **Check every configuration file in the build:** the pipeline checks `MachineConfiguration.json`. With one file per environment, add a `Test-MachineConfiguration.ps1` call for each, or loop over `Config\*.json`.
 
 ### 10.5 Onboarding an existing server
 
@@ -751,6 +800,8 @@ The scripts write to the console. Use `-Verbose` for per-resource detail, and `S
 
 | Symptom | Cause / fix |
 |---|---|
+| `… has N error(s), listed above, so nothing was applied` | The configuration is not valid. Fix the listed entries (see [4.4](#44-validation-before-anything-is-applied)); run `Test-MachineConfiguration.ps1` to check again. |
+| `WARNING: Configuration [0]….X: is not a known property and is ignored` | A misspelt property name. It has no effect until the spelling is fixed. |
 | `… stopped with an error: …` in the summary | A helper script stopped part-way. The resources it had finished are listed separately. The message names the cause. |
 | `Failed to parse JSON configuration file` | A syntax error in the file, for example an unescaped `\` or `"`. Validate with `Get-Content file -Raw \| ConvertFrom-Json`. Token values cannot cause this. |
 | `Failed to set property 'X' … Check property spelling/casing!` | The property does not exist at that path. Check its name in `%windir%\System32\inetsrv\config\schema\IIS_schema.xml`, or with `Get-ItemProperty IIS:\Sites\<site> \| fl *`. |
@@ -771,12 +822,13 @@ The repository includes automated tests for the **scripts**, not for your config
 
 | Test file | Covers |
 |---|---|
+| `WinDSC.Validation.Tests.ps1` | The schema and the validation rules: types, required and allowed values, unknown properties, protected folders, duplicates, bindings and pool references. The sample configuration has no issues. |
 | `ScriptAnalyzer.Tests.ps1` | Every script parses. The product scripts pass PSScriptAnalyzer with `PSScriptAnalyzerSettings.psd1`. The sample JSON is valid. |
-| `Apply-DesiredStateConfiguration.Tests.ps1` | The orchestrator end to end, on folders under the test folder: exit codes, summary, `-WhatIf`, `-ResultPath`, running from another folder, tokens resolved in memory and missing tokens. |
+| `Apply-DesiredStateConfiguration.Tests.ps1` | The orchestrator end to end, on folders under the test folder: exit codes, summary, `-WhatIf`, `-ResultPath`, running from another folder, tokens resolved in memory and missing tokens, validation errors and warnings, `-SkipValidation`. |
 | `WinDSC.Common.Tests.ps1` | Secret lookup (environment, SecretManagement), in-memory token resolution, hiding of password and key values. |
 | `Convert-Tokens.Tests.ps1` | Token replacement, `-Values` priority, `-FailOnMissing`, JSON escaping, UTF-8 without BOM. |
 | `Ensure-Hosts.Tests.ps1` | Add, update, remove, idempotency and `-WhatIf`, run against a copy of a hosts file. |
-| `Ensure-Directory.Tests.ps1` | Folder create and remove, attributes, NTFS grant and revoke, results and `-WhatIf` (shares not covered). |
+| `Ensure-Directory.Tests.ps1` | Folder create and remove (a drive root is refused), attributes, NTFS grant and revoke, results and `-WhatIf` (shares not covered). |
 | `Ensure-Certs.Tests.ps1` | Input validation, private-key file lookup, and a `-WhatIf` run on a throwaway PFX (nothing is imported). |
 | `Ensure-AppPool.Tests.ps1`, `Ensure-Website.Tests.ps1` | App pool and site logic, results and `-WhatIf`, with IIS cmdlets mocked. |
 
@@ -819,7 +871,8 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 - **Secrets in logs:** passwords and the values of properties whose name ends in `password` or `key` (for example machine keys) are shown as `(hidden)`. Other token values, such as account names, are shown.
 - **Exportable private keys:** certificates are imported with the `Exportable` flag. Remove it unless you need to export keys.
 - **SMB defaults:** new shares grant `Everyone: Read` unless you revoke it.
-- **Destructive operations:** `Absent` directories are deleted recursively without any safety check, and disabled features are removed from disk with `-Remove`. Protect these through code review.
+- **Destructive operations:** `Absent` directories are deleted recursively. Drive roots, system folders and the WinDSC folder are refused, but any other folder is deleted, with everything in it. Disabled features are removed from disk with `-Remove`. Protect these through code review.
+- **Validation is not a security boundary:** it catches mistakes, not malice. Anyone who can change the configuration can still make any change the scripts support.
 - **Secure file download:** the pipeline reads secure files through the REST API with the build identity's token. This bypasses the per-pipeline *secure file authorisation* that the built-in `DownloadSecureFile@1` task enforces. Restrict library permissions accordingly.
 
 ---

@@ -11,7 +11,8 @@ BeforeAll {
         param (
             [object[]]$Blocks,
             [switch]$WhatIf,
-            [string]$RawJson
+            [string]$RawJson,
+            [string[]]$ExtraArguments
         )
 
         $configPath = Join-Path $TestDrive 'config.json'
@@ -27,6 +28,7 @@ BeforeAll {
         $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script,
                        '-ConfigurationPath', $configPath, '-ResultPath', $resultPath)
         if ($WhatIf) { $arguments += '-WhatIf' }
+        if ($ExtraArguments) { $arguments += $ExtraArguments }
 
         # Continue: the child's error output must be captured, not thrown here.
         $ErrorActionPreference = 'Continue'
@@ -148,6 +150,40 @@ Describe 'Apply-DesiredStateConfiguration.ps1' {
 
             $run.ExitCode | Should -Be 0
             Test-Path -LiteralPath $dirA | Should -BeTrue
+        }
+    }
+
+    Context 'validation (review I4)' {
+
+        It 'exits 1 and applies nothing when the configuration has an error' {
+            $blocks = New-Block @(
+                [pscustomobject]@{ Path = $dirA },
+                [pscustomobject]@{ Path = $dirB; Permissions = @([pscustomobject]@{ AccountName = 'Users'; Access = 'Reed' }) }
+            )
+            $run = Invoke-Orchestrator $blocks
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -Match ([regex]::Escape("Directories[1].Permissions[0].Access: 'Reed' is not valid"))
+            Test-Path -LiteralPath $dirA | Should -BeFalse
+        }
+
+        It 'shows warnings and still applies the configuration' {
+            $blocks = New-Block @([pscustomobject]@{ Path = $dirA; Atributes = [pscustomobject]@{ Hidden = $false } })
+            $run = Invoke-Orchestrator $blocks
+
+            $run.ExitCode | Should -Be 0
+            $run.Output | Should -Match 'Atributes: is not a known property'
+            Test-Path -LiteralPath $dirA | Should -BeTrue
+        }
+
+        It 'with -SkipValidation applies the configuration without validating it' {
+            $blocks = New-Block @([pscustomobject]@{ Path = $dirA; Permissions = @([pscustomobject]@{ AccountName = 'Users'; Access = 'Reed' }) })
+            $run = Invoke-Orchestrator $blocks -ExtraArguments '-SkipValidation'
+
+            $run.Output | Should -Match 'SkipValidation'
+            # The folder is created; the bad permission then fails at run time.
+            Test-Path -LiteralPath $dirA | Should -BeTrue
+            $run.ExitCode | Should -Be 1
         }
     }
 

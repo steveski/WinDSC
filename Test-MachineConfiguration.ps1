@@ -1,0 +1,69 @@
+<#
+.SYNOPSIS
+    Checks a WinDSC configuration file without applying it.
+
+.DESCRIPTION
+    Validates the file against MachineConfiguration.schema.json and the rules in
+    WinDSC.Validation.ps1, the same checks Apply-DesiredStateConfiguration.ps1 runs before
+    it changes anything. Run it in the build, before deploying, and after editing a
+    configuration. It changes nothing and needs no administrator rights.
+
+    Tokens (#{Name}#) are not resolved: values that contain a token are not checked
+    against allowed values or formats.
+
+.PARAMETER ConfigurationPath
+    The configuration file. Default: .\MachineConfiguration.json
+
+.PARAMETER MachineName
+    Check only the blocks for this machine, as a run on that machine would. Without it,
+    every block is checked, for every machine named in it.
+
+.PARAMETER WarningsAsErrors
+    Exit 1 on warnings too, for example in a build that should stop on a misspelt property.
+
+.NOTES
+    Exit code: 0 when there are no errors, 1 otherwise.
+
+.EXAMPLE
+    .\Test-MachineConfiguration.ps1 -ConfigurationPath .\Config\Prod.json
+#>
+[CmdletBinding()]
+param (
+    [string]$ConfigurationPath = '.\MachineConfiguration.json',
+
+    [string]$MachineName,
+
+    [switch]$WarningsAsErrors
+)
+
+. (Join-Path $PSScriptRoot 'WinDSC.Common.ps1')
+. (Join-Path $PSScriptRoot 'WinDSC.Validation.ps1')
+
+if (-not (Test-Path -LiteralPath $ConfigurationPath)) {
+    Write-Error "Configuration file not found: $ConfigurationPath" -ErrorAction Continue
+    exit 1
+}
+
+try {
+    $configData = Get-Content -LiteralPath $ConfigurationPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+} catch {
+    Write-Error "$ConfigurationPath is not valid JSON: $($_.Exception.Message)" -ErrorAction Continue
+    exit 1
+}
+
+$issues = @(Test-WinDSCConfiguration -Configuration $configData -SchemaPath (Join-Path $PSScriptRoot 'MachineConfiguration.schema.json') -MachineName $MachineName | Sort-Object -Property Path)
+$errors = @($issues | Where-Object { $_.Severity -eq 'Error' })
+$warnings = @($issues | Where-Object { $_.Severity -eq 'Warning' })
+
+foreach ($issue in $issues) {
+    $colour = if ($issue.Severity -eq 'Error') { 'Red' } else { 'Yellow' }
+    Write-Host ("{0,-7} {1}: {2}" -f $issue.Severity, $issue.Path, $issue.Message) -ForegroundColor $colour
+}
+
+$scope = if ($MachineName) { "for $MachineName" } else { 'for all machines' }
+Write-Host ("{0} {1}: {2} error(s), {3} warning(s)." -f $ConfigurationPath, $scope, $errors.Count, $warnings.Count)
+
+if ($errors.Count -gt 0 -or ($WarningsAsErrors -and $warnings.Count -gt 0)) {
+    exit 1
+}
+exit 0

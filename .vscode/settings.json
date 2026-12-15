@@ -1,0 +1,13 @@
+{
+    // Completion, hover help and checks for WinDSC configuration files.
+    // Add the paths of your own configuration files here (e.g. "Config/*.json").
+    "json.schemas": [
+        {
+            "fileMatch": [
+                "MachineConfiguration*.json",
+                "Config/*.json"
+            ],
+            "url": "./MachineConfiguration.schema.json"
+        }
+    ]
+}

@@ -41,6 +41,14 @@ function Get-AccountSid {
 
 # 1. Ensure Directory Exists or Absent
 if ($ensureDir -eq "Absent") {
+    # A drive root, system folder or mistyped path must never be deleted (review V8).
+    $protectedReason = Test-WinDSCProtectedPath -Path $Config.Path
+    if ($protectedReason) {
+        Add-WinDSCFailure -Result $result -Message "Refusing to delete '$($Config.Path)': $protectedReason."
+        Complete-WinDSCResult -Result $result
+        return
+    }
+
     if (Test-Path -Path $Config.Path) {
         if ($PSCmdlet.ShouldProcess($Config.Path, "Remove folder and its contents")) {
             Write-Verbose "Directory exists and Ensure is Absent. Removing: $($Config.Path)"

@@ -13,6 +13,10 @@
     so no secret is written to disk. If any token has no value, nothing is applied and
     the script exits 1.
 
+    The blocks for this machine are then validated against MachineConfiguration.schema.json
+    and further rules (see WinDSC.Validation.ps1). Errors stop the run before anything is
+    applied; warnings are shown and the run continues.
+
 .PARAMETER ConfigurationPath
     Path to the JSON configuration file. Defaults to '.\MachineConfiguration.json'.
 
@@ -30,6 +34,10 @@
     Optional path of a JSON file to write the run's results to, for example a pipeline
     artifact or a drift report from a scheduled run. Written under -WhatIf too.
 
+.PARAMETER SkipValidation
+    Apply the configuration without validating it first. Only for when the validation
+    reports a problem that you know is wrong; please report it.
+
 .PARAMETER WhatIf
     Shows what would change without changing anything. The summary lists every change
     that would be made.
@@ -39,8 +47,8 @@
 
 .NOTES
     Exit code: 0 when every resource was applied (or is already in the desired state),
-    1 when the configuration could not be read, a token has no value, or any resource
-    failed. A failure in one
+    1 when the configuration could not be read, a token has no value, the configuration
+    is not valid, or any resource failed. A failure in one
     resource does not stop the others; they are all listed in the summary.
 
 .EXAMPLE
@@ -69,18 +77,21 @@ param (
     [Parameter(Mandatory = $false)]
     [string]$ResultPath,
 
+    [switch]$SkipValidation,
+
     [switch]$Help
 
 )
 
 function Show-Usage {
-    Write-Host "Usage: .\Apply-DesiredStateConfiguration.ps1 [-ConfigurationPath <path>] [-ResultPath <file>] [-WhatIf] [-Help]"
+    Write-Host "Usage: .\Apply-DesiredStateConfiguration.ps1 [-ConfigurationPath <path>] [-ResultPath <file>] [-WhatIf] [-SkipValidation] [-Help]"
     Write-Host ""
     Write-Host "Parameters:"
     Write-Host "  -ConfigurationPath  Path to the JSON configuration file. Default: .\MachineConfiguration.json"
     Write-Host "  -SvcAccount         Deprecated: use IdentityName and PasswordKey on each app pool."
     Write-Host "  -ResultPath         Also write the results to this JSON file."
     Write-Host "  -WhatIf             Show what would change, without changing anything."
+    Write-Host "  -SkipValidation     Do not validate the configuration first (not recommended)."
     Write-Host "  -Help               Show this usage message."
     Write-Host ""
     Write-Host "#{Name}# tokens are read from the environment variable Name, or from Get-Secret."
@@ -125,6 +136,7 @@ try {
 }
 
 . (Join-Path $PSScriptRoot 'WinDSC.Common.ps1')
+. (Join-Path $PSScriptRoot 'WinDSC.Validation.ps1')
 
 # Every Ensure script adds its results to this list (see WinDSC.Common.ps1).
 $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
@@ -167,6 +179,25 @@ if ($missingTokens.Count -gt 0) {
     $names = @($missingTokens | Sort-Object)
     Write-Error ("{0} token(s) in {1} have no value, so nothing was applied: {2}. Set an environment variable of that name (in Azure DevOps, map secret variables in the step's env: block), or add a SecretManagement secret." -f $names.Count, $ConfigurationPath, ($names -join ', ')) -ErrorAction Continue
     exit 1
+}
+
+# Validate this machine's blocks before changing anything.
+if ($SkipValidation) {
+    Write-Warning "-SkipValidation: the configuration is applied without being validated."
+} else {
+    $schemaPath = Join-Path $PSScriptRoot 'MachineConfiguration.schema.json'
+    $issues = @(Test-WinDSCConfiguration -Configuration $configData -SchemaPath $schemaPath -MachineName $currentMachine | Sort-Object -Property Path)
+    foreach ($issue in $issues | Where-Object { $_.Severity -eq 'Warning' }) {
+        Write-Warning ("Configuration {0}: {1}" -f $issue.Path, $issue.Message)
+    }
+    $validationErrors = @($issues | Where-Object { $_.Severity -eq 'Error' })
+    if ($validationErrors.Count -gt 0) {
+        foreach ($issue in $validationErrors) {
+            Write-Host ("  {0}: {1}" -f $issue.Path, $issue.Message) -ForegroundColor Red
+        }
+        Write-Error ("The configuration for {0} in {1} has {2} error(s), listed above, so nothing was applied." -f $currentMachine, $ConfigurationPath, $validationErrors.Count) -ErrorAction Continue
+        exit 1
+    }
 }
 if ($WhatIfPreference) {
     Write-Host "WhatIf: nothing will be changed." -ForegroundColor Yellow

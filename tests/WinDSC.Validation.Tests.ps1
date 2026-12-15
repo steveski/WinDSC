@@ -1,0 +1,263 @@
+# Validation of configurations against MachineConfiguration.schema.json and the extra
+# rules (review I4). Pure functions: nothing on the machine is read or changed.
+
+BeforeAll {
+    $root = Split-Path $PSScriptRoot -Parent
+    . (Join-Path $root 'WinDSC.Common.ps1')
+    . (Join-Path $root 'WinDSC.Validation.ps1')
+    $schemaPath = Join-Path $root 'MachineConfiguration.schema.json'
+
+    # Validates a configuration given as JSON text; returns the issues.
+    function Get-Issue {
+        param ([string]$Json, [string]$MachineName)
+        $parsed = $Json | ConvertFrom-Json
+        @(Test-WinDSCConfiguration -Configuration $parsed -SchemaPath $schemaPath -MachineName $MachineName)
+    }
+
+    # One block for WEB01 with the given JSON members, e.g. '"Hosts": [...]'.
+    function Get-BlockIssue {
+        param ([string]$Members)
+        Get-Issue -Json "[{ `"TargetMachineNames`": [`"WEB01`"], $Members }]"
+    }
+
+    function Get-ErrorText { param($Issues) ($Issues | Where-Object Severity -eq 'Error' | ForEach-Object { "$($_.Path): $($_.Message)" }) -join "`n" }
+    function Get-WarningText { param($Issues) ($Issues | Where-Object Severity -eq 'Warning' | ForEach-Object { "$($_.Path): $($_.Message)" }) -join "`n" }
+}
+
+Describe 'Test-WinDSCConfiguration' {
+
+    It 'finds nothing wrong with the sample configuration' {
+        $issues = Get-Issue -Json (Get-Content (Join-Path $root 'MachineConfiguration.json') -Raw)
+        ($issues | ForEach-Object { "$($_.Severity) $($_.Path): $($_.Message)" }) -join "`n" | Should -BeNullOrEmpty
+    }
+
+    It 'accepts a configuration that is a single block rather than an array' {
+        Get-Issue -Json '{ "TargetMachineNames": ["WEB01"] }' | Should -BeNullOrEmpty
+    }
+
+    It 'reports a missing schema file as an error' {
+        $issues = @(Test-WinDSCConfiguration -Configuration @() -SchemaPath (Join-Path $TestDrive 'none.json'))
+        $issues[0].Severity | Should -Be 'Error'
+        $issues[0].Message | Should -Match 'schema'
+    }
+
+    Context 'structure (schema)' {
+
+        It 'requires TargetMachineNames' {
+            Get-ErrorText (Get-Issue -Json '[{ "TimeZone": "UTC" }]') | Should -Match "\[0\]: is missing the required property 'TargetMachineNames'"
+        }
+
+        It 'reports a wrong type with its path' {
+            Get-ErrorText (Get-BlockIssue '"IISWebSites": [ { "SiteName": "S", "ContentPath": "C:\\s", "Bindings": [ { "Protocol": "http", "Port": "80" } ] } ]') |
+                Should -Match ([regex]::Escape('[0].IISWebSites[0].Bindings[0].Port: must be integer, but is string'))
+        }
+
+        It 'checks number ranges' {
+            Get-ErrorText (Get-BlockIssue '"IISWebSites": [ { "SiteName": "S", "ContentPath": "C:\\s", "Bindings": [ { "Protocol": "http", "Port": 70000 } ] } ]') |
+                Should -Match '70000 is more than 65535'
+        }
+
+        It 'reports a value that is not allowed, and lists the allowed ones' {
+            Get-ErrorText (Get-BlockIssue '"IISAppPools": [ { "Name": "P", "ManagedPipelineMode": "Clasic" } ]') |
+                Should -Match "'Clasic' is not allowed; use one of: Integrated, Classic"
+        }
+
+        It 'matches allowed values without regard to case, as the scripts do' {
+            Get-BlockIssue '"IISAppPools": [ { "Name": "P", "Ensure": "absent", "ManagedPipelineMode": "integrated" } ]' | Should -BeNullOrEmpty
+        }
+
+        It 'warns about an unknown (misspelt) property, without failing' {
+            $issues = Get-BlockIssue '"IISWebSites": [ { "SiteName": "S", "ContentPath": "C:\\s", "AppPol": "P" } ]'
+            Get-ErrorText $issues | Should -BeNullOrEmpty
+            Get-WarningText $issues | Should -Match ([regex]::Escape('[0].IISWebSites[0].AppPol: is not a known property'))
+        }
+
+        It 'ignores properties starting with _, so they can hold comments' {
+            Get-BlockIssue '"_comment": "web servers", "Hosts": [ { "_note": "x", "HostName": "a", "IpAddress": "10.0.0.1" } ]' | Should -BeNullOrEmpty
+        }
+
+        It 'requires ContentPath for a Present site, but not for an Absent one' {
+            Get-ErrorText (Get-BlockIssue '"IISWebSites": [ { "SiteName": "S" } ]') | Should -Match "missing the required property 'ContentPath'"
+            Get-BlockIssue '"IISWebSites": [ { "SiteName": "S", "Ensure": "Absent" } ]' | Should -BeNullOrEmpty
+        }
+
+        It 'requires a Thumbprint to remove a certificate, and SecureFile and PasswordKey to install one' {
+            Get-ErrorText (Get-BlockIssue '"Certificates": [ { "Ensure": "Absent", "ManageForAccount": "Computer" } ]') | Should -Match "'Thumbprint'"
+            $install = Get-ErrorText (Get-BlockIssue '"Certificates": [ { "ManageForAccount": "Computer" } ]')
+            $install | Should -Match "'SecureFile'"
+            $install | Should -Match "'PasswordKey'"
+        }
+
+        It 'accepts IISServerAdvancedSettings as an object or an array, but not as a string' {
+            Get-BlockIssue '"IISServerAdvancedSettings": { "system.web/machineKey/validation": "AES" }' | Should -BeNullOrEmpty
+            Get-BlockIssue '"IISServerAdvancedSettings": [ { "system.web/machineKey/validation": "AES" } ]' | Should -BeNullOrEmpty
+            Get-ErrorText (Get-BlockIssue '"IISServerAdvancedSettings": "x"') | Should -Match 'IISServerAdvancedSettings'
+        }
+
+        It 'does not check allowed values in a string that holds a token' {
+            Get-BlockIssue '"Certificates": [ { "SecureFile": "a.pfx", "PasswordKey": "K", "ManageForAccount": "#{CertStore}#" } ]' | Should -BeNullOrEmpty
+        }
+
+        It 'only uses keywords the interpreter supports' {
+            $supported = @('$schema', '$id', '$ref', 'title', 'description', 'definitions', 'type', 'properties',
+                'required', 'additionalProperties', 'patternProperties', 'items', 'enum', 'minItems', 'minimum',
+                'maximum', 'minLength', 'pattern', 'anyOf', 'if', 'then', 'else')
+            $unsupported = New-Object System.Collections.Generic.List[string]
+            function Find-Keyword {
+                param ($Node, [bool]$IsSchema)
+                if ($Node -is [array]) { foreach ($item in $Node) { Find-Keyword $item $IsSchema }; return }
+                if ($Node -isnot [System.Management.Automation.PSCustomObject]) { return }
+                foreach ($property in $Node.PSObject.Properties) {
+                    if ($IsSchema -and $supported -notcontains $property.Name) { $unsupported.Add($property.Name) }
+                    # Children of these hold names mapped to schemas, not keywords.
+                    if ($property.Name -in 'properties', 'patternProperties', 'definitions') {
+                        foreach ($child in $property.Value.PSObject.Properties) { Find-Keyword $child.Value $true }
+                    } elseif ($property.Name -in 'items', 'additionalProperties', 'anyOf', 'if', 'then', 'else') {
+                        Find-Keyword $property.Value $true
+                    }
+                }
+            }
+            Find-Keyword (Get-Content $schemaPath -Raw | ConvertFrom-Json) $true
+            $unsupported | Should -BeNullOrEmpty
+        }
+    }
+
+    Context 'rules a schema cannot express' {
+
+        It 'refuses to delete a drive root or a system folder (review V8)' {
+            $errors = Get-ErrorText (Get-BlockIssue ('"Directories": [ {{ "Path": "C:\\", "Ensure": "Absent" }}, {{ "Path": "{0}", "Ensure": "Absent" }} ]' -f ($env:ProgramFiles -replace '\\', '\\')))
+            $errors | Should -Match 'drive root'
+            $errors | Should -Match 'protected folder'
+        }
+
+        It 'allows deleting an ordinary folder' {
+            Get-BlockIssue '"Directories": [ { "Path": "D:\\Old\\Site", "Ensure": "Absent" } ]' | Should -BeNullOrEmpty
+        }
+
+        It 'requires an absolute folder path' {
+            Get-ErrorText (Get-BlockIssue '"Directories": [ { "Path": "Sites\\Shop" } ]') | Should -Match 'must be an absolute path'
+        }
+
+        It 'checks NTFS rights, inheritance and propagation' {
+            $errors = Get-ErrorText (Get-BlockIssue '"Directories": [ { "Path": "D:\\x", "Permissions": [
+                { "AccountName": "Users", "Access": "Read, Write" },
+                { "AccountName": "Users", "Access": "Reed" },
+                { "AccountName": "Users", "Access": "Read", "Inheritance": "Containers" } ] } ]')
+            $errors | Should -Not -Match 'Permissions\[0\]'
+            $errors | Should -Match "Permissions\[1\].Access: 'Reed' is not valid"
+            $errors | Should -Match "Permissions\[2\].Inheritance: 'Containers' is not valid"
+        }
+
+        It 'checks IP addresses of hosts entries' {
+            $errors = Get-ErrorText (Get-BlockIssue '"Hosts": [ { "HostName": "a", "IpAddress": "10.0.0.256" }, { "HostName": "b", "IpAddress": "::1" } ]')
+            $errors | Should -Match "Hosts\[0\].IpAddress: '10.0.0.256' is not a valid"
+            $errors | Should -Not -Match 'Hosts\[1\]'
+        }
+
+        It 'requires configuration paths in IISServerAdvancedSettings' {
+            Get-ErrorText (Get-BlockIssue '"IISServerAdvancedSettings": { "validation": "AES" }') | Should -Match "must be a configuration path"
+        }
+
+        It 'reports duplicates in one block as errors, ignoring case' {
+            $errors = Get-ErrorText (Get-BlockIssue '"IISAppPools": [ { "Name": "Pool1" }, { "Name": "POOL1" } ], "Hosts": [ { "HostName": "a", "IpAddress": "10.0.0.1" }, { "HostName": "A", "IpAddress": "10.0.0.2" } ]')
+            $errors | Should -Match "App pool 'POOL1' is already defined at \[0\].IISAppPools\[0\].Name"
+            $errors | Should -Match "Hosts entry 'A' is already defined"
+        }
+
+        It 'reports a binding used twice on one site' {
+            Get-ErrorText (Get-BlockIssue '"IISWebSites": [ { "SiteName": "S", "ContentPath": "C:\\s", "Bindings": [ { "Protocol": "http", "Port": 80 }, { "Protocol": "http", "Port": 80 } ] } ]') |
+                Should -Match "Binding 'http :80' is already defined"
+        }
+
+        It 'warns about an account identity without a PasswordKey' {
+            Get-WarningText (Get-BlockIssue '"IISAppPools": [ { "Name": "P", "IdentityName": "DOMAIN\\svc" } ]') | Should -Match 'no PasswordKey'
+            Get-BlockIssue '"IISAppPools": [ { "Name": "P", "IdentityName": "NetworkService" } ]' | Should -BeNullOrEmpty
+        }
+    }
+
+    Context 'rules across the blocks for one machine' {
+
+        It 'warns when a resource is defined in two blocks for the same machine' {
+            $issues = Get-Issue -Json '[
+                { "TargetMachineNames": ["WEB01", "WEB02"], "IISAppPools": [ { "Name": "P" } ] },
+                { "TargetMachineNames": ["WEB01"], "IISAppPools": [ { "Name": "P" } ] } ]'
+            Get-ErrorText $issues | Should -BeNullOrEmpty
+            Get-WarningText $issues | Should -Match "App pool 'P' is defined in blocks \[0\], \[1\]"
+            @($issues).Count | Should -Be 1
+        }
+
+        It 'does not warn when the blocks are for different machines' {
+            Get-Issue -Json '[
+                { "TargetMachineNames": ["WEB01"], "IISAppPools": [ { "Name": "P" } ] },
+                { "TargetMachineNames": ["WEB02"], "IISAppPools": [ { "Name": "P" } ] } ]' | Should -BeNullOrEmpty
+        }
+
+        It 'reports a site that uses a pool the configuration removes' {
+            $issues = Get-Issue -Json '[
+                { "TargetMachineNames": ["WEB01"], "IISAppPools": [ { "Name": "P" } ] },
+                { "TargetMachineNames": ["WEB01"], "IISAppPools": [ { "Name": "P", "Ensure": "Absent" } ],
+                  "IISWebSites": [ { "SiteName": "S", "ContentPath": "C:\\s", "AppPool": "P" } ] } ]'
+            Get-ErrorText $issues | Should -Match "Website 'S' uses app pool 'P', which the configuration removes"
+        }
+
+        It 'warns about a pool that is not defined, except DefaultAppPool' {
+            $issues = Get-BlockIssue '"IISWebSites": [
+                { "SiteName": "S1", "ContentPath": "C:\\s", "AppPool": "Other", "WebApps": [ { "Name": "api", "ContentPath": "C:\\a", "AppPool": "Missing" } ] },
+                { "SiteName": "S2", "ContentPath": "C:\\s", "AppPool": "DefaultAppPool" } ]'
+            $warnings = Get-WarningText $issues
+            $warnings | Should -Match "Website 'S1' uses app pool 'Other'"
+            $warnings | Should -Match "Application 'api' uses app pool 'Missing'"
+            $warnings | Should -Not -Match 'DefaultAppPool'
+        }
+
+        It 'reports the same binding on two sites of one machine' {
+            $issues = Get-Issue -Json '[
+                { "TargetMachineNames": ["WEB01"], "IISWebSites": [ { "SiteName": "A", "ContentPath": "C:\\a", "Bindings": [ { "Protocol": "http", "Port": 80, "HostHeader": "x" } ] } ] },
+                { "TargetMachineNames": ["WEB01"], "IISWebSites": [ { "SiteName": "B", "ContentPath": "C:\\b", "Bindings": [ { "Protocol": "http", "Port": 80, "HostHeader": "X" } ] } ] } ]'
+            Get-ErrorText $issues | Should -Match "binding 'http X:80' is also used by website 'A'"
+        }
+
+        It 'with -MachineName checks only that machine''s blocks' {
+            $json = '[ { "TargetMachineNames": ["WEB01"] }, { "TargetMachineNames": ["WEB02"], "Hosts": [ { "HostName": "a", "IpAddress": "bad" } ] } ]'
+            Get-Issue -Json $json -MachineName 'WEB01' | Should -BeNullOrEmpty
+            Get-ErrorText (Get-Issue -Json $json -MachineName 'WEB02') | Should -Match "\[1\].Hosts\[0\].IpAddress"
+        }
+    }
+}
+
+Describe 'Test-WinDSCProtectedPath (review V8)' {
+
+    It 'protects <path>' -TestCases @(
+        @{ Path = 'C:\' }
+        @{ Path = 'C:' }
+        @{ Path = '\\server\share' }
+        @{ Path = $env:SystemRoot }
+        @{ Path = (Join-Path $env:SystemRoot 'Temp\x') }
+        @{ Path = $env:ProgramFiles }
+        @{ Path = $env:ProgramData }
+        @{ Path = (Join-Path $env:SystemDrive 'Users') }
+        @{ Path = $env:USERPROFILE }
+        @{ Path = "$env:ProgramFiles\" }
+    ) {
+        Test-WinDSCProtectedPath -Path $Path | Should -Not -BeNullOrEmpty
+    }
+
+    It 'protects the folder that holds the WinDSC scripts' {
+        Test-WinDSCProtectedPath -Path $root | Should -Not -BeNullOrEmpty
+    }
+
+    It 'protects a folder that contains a protected folder' {
+        # The parent of the scripts folder is neither a drive root nor a system folder.
+        $parent = Split-Path $root -Parent
+        Test-WinDSCProtectedPath -Path $parent | Should -Match 'contains the protected folder'
+    }
+
+    It 'allows <path>' -TestCases @(
+        @{ Path = 'D:\Sites\Old' }
+        @{ Path = (Join-Path $env:ProgramFiles 'MyApp\Cache') }
+        @{ Path = '\\server\share\folder' }
+        @{ Path = (Join-Path $env:USERPROFILE 'old-folder') }
+    ) {
+        Test-WinDSCProtectedPath -Path $Path | Should -BeNullOrEmpty
+    }
+}

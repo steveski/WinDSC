@@ -1,0 +1,367 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/PerigeeSolutions/WinDSC/MachineConfiguration.schema.json",
+  "title": "WinDSC machine configuration",
+  "description": "An array of configuration blocks. Each block applies to the servers in its TargetMachineNames. Used by editors for completion and checks, and by Apply-DesiredStateConfiguration.ps1 and Test-MachineConfiguration.ps1 to validate a configuration before it is applied. Only these keywords are used, because the scripts read the schema themselves: type, properties, required, additionalProperties, patternProperties, items, enum, minItems, minimum, maximum, minLength, pattern, anyOf, if/then/else, $ref. Enum values are matched without regard to case, as PowerShell does.",
+  "type": "array",
+  "items": { "$ref": "#/definitions/block" },
+
+  "definitions": {
+    "ensure": {
+      "description": "Present (default) creates or updates the resource. Absent removes it.",
+      "type": "string",
+      "enum": ["Present", "Absent"]
+    },
+
+    "isAbsent": {
+      "properties": { "Ensure": { "enum": ["Absent"] } },
+      "required": ["Ensure"]
+    },
+
+    "block": {
+      "type": "object",
+      "required": ["TargetMachineNames"],
+      "additionalProperties": false,
+      "patternProperties": { "^[_$]": {} },
+      "properties": {
+        "TargetMachineNames": {
+          "description": "The NetBIOS computer names (COMPUTERNAME) this block applies to. Not case-sensitive. Tokens are not supported here.",
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "TimeZone": {
+          "description": "A Windows time zone ID, as listed by Get-TimeZone -ListAvailable.",
+          "type": "string",
+          "minLength": 1
+        },
+        "EnabledFeatures": {
+          "description": "Windows features to install (Get-WindowsFeature names).",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "DisabledFeatures": {
+          "description": "Windows features to uninstall. They are removed with -Remove, which also deletes the payload.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "IISServerAdvancedSettings": {
+          "description": "Server-wide settings written to MACHINE/WEBROOT. Each key is a configuration path containing '/', e.g. system.web/machineKey/validation.",
+          "anyOf": [
+            { "type": "object" },
+            { "type": "array", "items": { "type": "object" } }
+          ]
+        },
+        "Directories": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/directory" }
+        },
+        "IISAppPools": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/appPool" }
+        },
+        "IISWebSites": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/website" }
+        },
+        "Hosts": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/hostEntry" }
+        },
+        "EventLogs": {
+          "description": "Event log sources: each key is a source name.",
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/eventSource" }
+        },
+        "Certificates": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/certificate" }
+        }
+      }
+    },
+
+    "directory": {
+      "type": "object",
+      "required": ["Path"],
+      "additionalProperties": false,
+      "patternProperties": { "^_": {} },
+      "properties": {
+        "Path": {
+          "description": "Absolute folder path, e.g. D:\\\\Sites\\\\Shop or \\\\\\\\server\\\\share\\\\folder.",
+          "type": "string",
+          "minLength": 1
+        },
+        "Ensure": {
+          "$ref": "#/definitions/ensure",
+          "description": "Absent deletes the folder and everything in it. Drive roots and system folders are refused."
+        },
+        "Attributes": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ReadOnly": { "type": "boolean" },
+            "Hidden": { "type": "boolean" },
+            "System": { "type": "boolean" }
+          }
+        },
+        "Permissions": {
+          "description": "NTFS access rules. Additive: a Present rule never takes rights away.",
+          "type": "array",
+          "items": { "$ref": "#/definitions/ntfsPermission" }
+        },
+        "Shares": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/share" }
+        },
+        "Share": {
+          "description": "A single share; the same as a one-item Shares list.",
+          "$ref": "#/definitions/share"
+        }
+      }
+    },
+
+    "ntfsPermission": {
+      "type": "object",
+      "required": ["AccountName"],
+      "additionalProperties": false,
+      "patternProperties": { "^_": {} },
+      "properties": {
+        "AccountName": { "type": "string", "minLength": 1 },
+        "Access": {
+          "description": "FileSystemRights, e.g. FullControl, Modify, ReadAndExecute, Read, Write, or a comma-separated list such as \"Read, Write\". Required unless Ensure is Absent.",
+          "type": "string",
+          "minLength": 1
+        },
+        "Type": { "type": "string", "enum": ["Allow", "Deny"] },
+        "Inheritance": {
+          "description": "InheritanceFlags. Default: ContainerInherit, ObjectInherit.",
+          "type": "string"
+        },
+        "Propagation": {
+          "description": "PropagationFlags. Default: None.",
+          "type": "string"
+        },
+        "Ensure": {
+          "$ref": "#/definitions/ensure",
+          "description": "Absent removes the account's explicit rules."
+        }
+      },
+      "if": { "$ref": "#/definitions/isAbsent" },
+      "else": { "required": ["Access"] }
+    },
+
+    "share": {
+      "type": "object",
+      "required": ["Name"],
+      "additionalProperties": false,
+      "patternProperties": { "^_": {} },
+      "properties": {
+        "Name": { "type": "string", "minLength": 1 },
+        "Description": { "type": "string" },
+        "Ensure": { "$ref": "#/definitions/ensure" },
+        "Permissions": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/sharePermission" }
+        },
+        "Type": { "description": "Not used.", "type": "string" },
+        "AdministrativeShare": { "description": "Not used.", "type": "boolean" }
+      }
+    },
+
+    "sharePermission": {
+      "type": "object",
+      "required": ["AccountName"],
+      "additionalProperties": false,
+      "patternProperties": { "^_": {} },
+      "properties": {
+        "AccountName": { "type": "string", "minLength": 1 },
+        "Access": { "type": "string", "enum": ["Full", "FullControl", "Change", "Read", "Custom"] },
+        "Ensure": { "$ref": "#/definitions/ensure" }
+      },
+      "if": { "$ref": "#/definitions/isAbsent" },
+      "else": { "required": ["Access"] }
+    },
+
+    "appPool": {
+      "type": "object",
+      "required": ["Name"],
+      "additionalProperties": false,
+      "patternProperties": { "^_": {} },
+      "properties": {
+        "Name": { "type": "string", "minLength": 1 },
+        "Ensure": { "$ref": "#/definitions/ensure" },
+        "ManagedRuntimeVersion": {
+          "description": "\"\" means No Managed Code. Omit to leave it unchanged.",
+          "type": "string",
+          "enum": ["", "v2.0", "v4.0"]
+        },
+        "ManagedPipelineMode": { "type": "string", "enum": ["Integrated", "Classic"] },
+        "Enable32BitAppOnWin64": { "type": "boolean" },
+        "IdentityName": {
+          "description": "DOMAIN\\\\user (with PasswordKey), or ApplicationPoolIdentity, NetworkService, LocalService or LocalSystem.",
+          "type": "string",
+          "minLength": 1
+        },
+        "PasswordKey": {
+          "description": "Name of the environment variable or SecretManagement secret that holds the account's password.",
+          "type": "string",
+          "minLength": 1
+        },
+        "AdvancedSettings": {
+          "description": "Any app pool property, e.g. StartMode, processModel.idleTimeout, recycling.periodicRestart.schedule.",
+          "type": "object"
+        }
+      }
+    },
+
+    "binding": {
+      "type": "object",
+      "required": ["Protocol", "Port"],
+      "additionalProperties": false,
+      "patternProperties": { "^_": {} },
+      "properties": {
+        "Protocol": {
+          "description": "http or https (others, such as net.tcp, are passed to IIS as they are).",
+          "type": "string",
+          "minLength": 1
+        },
+        "Port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "HostHeader": { "type": "string" }
+      }
+    },
+
+    "advancedSettings": {
+      "description": "IIS properties. Keys with '/' are configuration paths, other keys are item properties.",
+      "anyOf": [
+        { "type": "object" },
+        { "type": "array", "items": { "type": "object" } }
+      ]
+    },
+
+    "machineKeys": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["Section", "Property", "Value"],
+        "additionalProperties": false,
+        "properties": {
+          "Section": { "type": "string", "minLength": 1 },
+          "Property": { "type": "string", "minLength": 1 },
+          "Value": { "type": "string" }
+        }
+      }
+    },
+
+    "website": {
+      "type": "object",
+      "required": ["SiteName"],
+      "additionalProperties": false,
+      "patternProperties": { "^_": {} },
+      "properties": {
+        "SiteName": { "type": "string", "minLength": 1 },
+        "Ensure": {
+          "$ref": "#/definitions/ensure",
+          "description": "Absent removes the site; its content folder is kept."
+        },
+        "ContentPath": { "type": "string", "minLength": 1 },
+        "AppPool": { "type": "string", "minLength": 1 },
+        "Bindings": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/binding" }
+        },
+        "FailedRequestTracing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "Enabled": { "type": "boolean" },
+            "LogDirectory": { "type": "string" },
+            "MaxTraceFiles": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "AdvancedSettings": { "$ref": "#/definitions/advancedSettings" },
+        "MachineKeys": { "$ref": "#/definitions/machineKeys" },
+        "WebApps": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/webApp" }
+        }
+      },
+      "if": { "$ref": "#/definitions/isAbsent" },
+      "else": { "required": ["ContentPath"] }
+    },
+
+    "webApp": {
+      "type": "object",
+      "required": ["Name"],
+      "additionalProperties": false,
+      "patternProperties": { "^_": {} },
+      "properties": {
+        "Name": {
+          "description": "Application path under the site, e.g. api for /api.",
+          "type": "string",
+          "minLength": 1
+        },
+        "Ensure": { "$ref": "#/definitions/ensure" },
+        "ContentPath": { "type": "string", "minLength": 1 },
+        "AppPool": { "type": "string", "minLength": 1 },
+        "AdvancedSettings": { "$ref": "#/definitions/advancedSettings" },
+        "MachineKeys": { "$ref": "#/definitions/machineKeys" },
+        "Bindings": {
+          "description": "Not used: applications use their site's bindings.",
+          "type": "array"
+        }
+      },
+      "if": { "$ref": "#/definitions/isAbsent" },
+      "else": { "required": ["ContentPath"] }
+    },
+
+    "hostEntry": {
+      "type": "object",
+      "required": ["HostName"],
+      "additionalProperties": false,
+      "patternProperties": { "^_": {} },
+      "properties": {
+        "HostName": { "type": "string", "minLength": 1, "pattern": "^\\S+$" },
+        "IpAddress": { "description": "IPv4 or IPv6 address. Required unless Ensure is Absent.", "type": "string", "minLength": 1 },
+        "Ensure": { "$ref": "#/definitions/ensure" }
+      },
+      "if": { "$ref": "#/definitions/isAbsent" },
+      "else": { "required": ["IpAddress"] }
+    },
+
+    "eventSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": { "^_": {} },
+      "properties": {
+        "LogName": { "description": "Default: Application.", "type": "string", "minLength": 1 },
+        "Ensure": { "$ref": "#/definitions/ensure" },
+        "EventId": { "description": "Not used.", "type": "integer" },
+        "Level": { "description": "Not used.", "type": "string" }
+      }
+    },
+
+    "certificate": {
+      "type": "object",
+      "required": ["ManageForAccount"],
+      "additionalProperties": false,
+      "patternProperties": { "^_": {} },
+      "properties": {
+        "Name": { "description": "A label only.", "type": "string" },
+        "Ensure": { "$ref": "#/definitions/ensure" },
+        "SecureFile": { "description": "PFX file name, read from the Certificates folder.", "type": "string", "minLength": 1 },
+        "PasswordKey": { "description": "Name of the environment variable or SecretManagement secret that holds the PFX password.", "type": "string", "minLength": 1 },
+        "ManageForAccount": { "type": "string", "enum": ["Computer", "User"] },
+        "ReadAccessAccounts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "Accounts": {
+          "description": "Map of account to Read or FullControl on the private key.",
+          "type": "object",
+          "additionalProperties": { "type": "string", "enum": ["Read", "FullControl"] }
+        },
+        "Thumbprint": { "description": "Thumbprint of the certificate to remove (Ensure Absent).", "type": "string", "minLength": 1 }
+      },
+      "if": { "$ref": "#/definitions/isAbsent" },
+      "then": { "required": ["Thumbprint"] },
+      "else": { "required": ["SecureFile", "PasswordKey"] }
+    }
+  }
+}

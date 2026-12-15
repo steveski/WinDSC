@@ -71,6 +71,19 @@ Describe 'Ensure-Directory.ps1' {
             Should -Be ([System.Security.AccessControl.FileSystemRights]::Modify)
     }
 
+    It 'refuses to delete a drive root, and reports it as Failed (review V8)' {
+        # Safe even if the check were broken: Remove-Item is mocked and the drive does not exist.
+        Mock Remove-Item {}
+        $missingDrive = [char[]](68..90) | Where-Object { -not (Test-Path "$($_):\") } | Select-Object -Last 1
+        $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+
+        Invoke-EnsureDirectory @{ Path = "$($missingDrive):\"; Ensure = 'Absent' }
+
+        Should -Invoke Remove-Item -Times 0 -Exactly
+        $WinDSCRunResults[0].Status | Should -Be 'Failed'
+        ($WinDSCRunResults[0].Errors -join "`n") | Should -Match 'drive root'
+    }
+
     It 'removes an explicit NTFS permission with Ensure = Absent' {
         Invoke-EnsureDirectory @{ Path = $dir; Permissions = @([pscustomobject]@{ AccountName = $currentUser; Access = 'Modify' }) }
         Invoke-EnsureDirectory @{ Path = $dir; Permissions = @([pscustomobject]@{ AccountName = $currentUser; Ensure = 'Absent' }) }

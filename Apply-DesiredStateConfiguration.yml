@@ -74,6 +74,15 @@ stages:
         testRunTitle: 'WinDSC tests'
         failTaskOnFailedTests: true
 
+    # --- Configuration check: the same validation the servers run before applying. ---
+    - task: PowerShell@2
+      displayName: 'Validate MachineConfiguration.json'
+      inputs:
+        targetType: 'filePath'
+        filePath: '$(Build.SourcesDirectory)/Test-MachineConfiguration.ps1'
+        arguments: '-ConfigurationPath "$(Build.SourcesDirectory)/MachineConfiguration.json"'
+        workingDirectory: '$(Build.SourcesDirectory)'
+
     - task: PowerShell@2
       displayName: 'Package scripts and configs'
       inputs:
@@ -82,7 +91,9 @@ stages:
           New-Item -ItemType Directory -Path '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/Apply-DesiredStateConfiguration.ps1' -Destination '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/Ensure-*.ps1' -Destination '${{ parameters.publishPath }}' -Force
-          Copy-Item -Path '$(Build.SourcesDirectory)/WinDSC.Common.ps1' -Destination '${{ parameters.publishPath }}' -Force
+          Copy-Item -Path '$(Build.SourcesDirectory)/WinDSC.*.ps1' -Destination '${{ parameters.publishPath }}' -Force
+          Copy-Item -Path '$(Build.SourcesDirectory)/Test-MachineConfiguration.ps1' -Destination '${{ parameters.publishPath }}' -Force
+          Copy-Item -Path '$(Build.SourcesDirectory)/MachineConfiguration.schema.json' -Destination '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/MachineConfiguration.json' -Destination '${{ parameters.publishPath }}' -Recurse -Force
   
     - task: PublishPipelineArtifact@2
@@ -189,8 +200,9 @@ stages:
               targetType: 'filePath'
               filePath: '$(workingDirectory)/Apply-DesiredStateConfiguration.ps1'
               workingDirectory: '$(workingDirectory)'
-              # Exit code 1 (a token without a value, or any resource failed) fails
-              # this step; the summary in the log lists every change and failure.
+              # Exit code 1 (a token without a value, an invalid configuration, or any
+              # resource failed) fails this step; the summary in the log lists every
+              # change and failure.
               arguments: >
                 -ConfigurationPath "$(workingDirectory)/MachineConfiguration.json"
                 -WhatIf:$${{ parameters.whatIf }}
