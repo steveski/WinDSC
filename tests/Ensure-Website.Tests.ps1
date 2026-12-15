@@ -4,14 +4,34 @@ BeforeAll {
     $script = Join-Path (Split-Path $PSScriptRoot -Parent) 'Ensure-Website.ps1'
 
     # Stand-ins for WebAdministration cmdlets so they can be mocked on machines without IIS.
-    function New-Website { param($Name, $Port, $IPAddress, $HostHeader, $PhysicalPath, $ApplicationPool, [switch]$Force, [switch]$Ssl) }
+    function New-Website { param($Name, $Port, $IPAddress, $HostHeader, $PhysicalPath, $ApplicationPool, [switch]$Force, [switch]$Ssl, $SslFlags) }
     function Remove-Website { param($Name) }
     function Get-WebBinding { param($Name, $Protocol, $Port, $HostHeader) }
-    function New-WebBinding { param($Name, $Protocol, $Port, $HostHeader, $IPAddress) }
+    function New-WebBinding { param($Name, $Protocol, $Port, $HostHeader, $IPAddress, $SslFlags) }
+    function Set-WebBinding { param($Name, $BindingInformation, $PropertyName, $Value) }
+    function New-WebVirtualDirectory { param($Site, $Application, $Name, $PhysicalPath) }
+    function Remove-WebVirtualDirectory { param($Site, $Application, $Name) }
     function Remove-WebBinding { param([Parameter(ValueFromPipeline = $true)]$InputObject) process {} }
     function Set-WebConfigurationProperty { param($PSPath, $Filter, $Name, $Value, $Location) }
     function Get-WebConfigurationProperty { param($PSPath, $Filter, $Name, $Location) }
     function New-WebApplication { param($Name, $Site, $PhysicalPath, $ApplicationPool) }
+
+    # A binding as Get-WebBinding returns it; certificate calls are recorded in Calls.
+    function New-FakeBinding {
+        param ([string]$Protocol = 'https', [string]$Info = '*:443:shop.local', [string]$Hash = '', [string]$Store = '', $SslFlags = 0)
+        $binding = [pscustomobject]@{
+            protocol = $Protocol; bindingInformation = $Info; certificateHash = $Hash; certificateStoreName = $Store; sslFlags = $SslFlags
+            Calls = New-Object System.Collections.Generic.List[string]
+        }
+        $binding | Add-Member -MemberType ScriptMethod -Name AddSslCertificate -Value { param($hash, $store) $this.Calls.Add("add $hash $store") }
+        $binding | Add-Member -MemberType ScriptMethod -Name RemoveSslCertificate -Value { $this.Calls.Add('remove') }
+        $binding
+    }
+
+    function New-FakeCertificate {
+        param ([string]$Thumbprint, [string]$Subject = 'CN=shop.local', [bool]$HasPrivateKey = $true, [int]$DaysLeft = 300)
+        [pscustomobject]@{ Thumbprint = $Thumbprint; Subject = $Subject; HasPrivateKey = $HasPrivateKey; NotBefore = (Get-Date).AddDays(-10); NotAfter = (Get-Date).AddDays($DaysLeft) }
+    }
 
     function New-SiteConfig {
         param([string]$Protocol = 'http', [int]$Port = 80, [string]$HostHeader = 'site1.local', [hashtable]$Extra = @{})
@@ -39,6 +59,7 @@ Describe 'Ensure-Website.ps1' {
         Mock Get-WebBinding {}
         Mock New-WebBinding {}
         Mock Remove-WebBinding {}
+        Mock Set-WebBinding {}
         Mock Set-ItemProperty {}
         Mock Set-WebConfigurationProperty {}
         Mock Write-Host {}
@@ -94,6 +115,253 @@ Describe 'Ensure-Website.ps1' {
             & $script -Config (New-SiteConfig)
 
             Should -Invoke New-WebBinding -Times 0 -Exactly
+        }
+    }
+
+    Context 'binding identity, IP address and SNI (review I5)' {
+
+        It 'adds a binding on a specific IP address with its sslFlags' {
+            $binding = [pscustomobject]@{ Protocol = 'https'; Port = 443; HostHeader = 'shop.local'; IPAddress = '10.0.0.5'; SslFlags = 1 }
+            & $script -Config (New-SiteConfig -Extra @{ Bindings = @($binding) })
+
+            Should -Invoke New-WebBinding -Times 1 -Exactly -ParameterFilter {
+                $Protocol -eq 'https' -and $Port -eq 443 -and $IPAddress -eq '10.0.0.5' -and $HostHeader -eq 'shop.local' -and $SslFlags -eq 1
+            }
+        }
+
+        It 'treats a binding on another IP address as a different binding' {
+            Mock Get-WebBinding { [pscustomobject]@{ protocol = 'http'; bindingInformation = '10.0.0.9:80:site1.local' } }
+            & $script -Config (New-SiteConfig)
+
+            Should -Invoke New-WebBinding -Times 1 -Exactly -ParameterFilter { $IPAddress -eq '*' }
+        }
+
+        It 'reads IPv6 binding information' {
+            Mock Get-WebBinding { [pscustomobject]@{ protocol = 'http'; bindingInformation = '[fe80::1]:80:site1.local' } }
+            $binding = [pscustomobject]@{ Protocol = 'http'; Port = 80; HostHeader = 'site1.local'; IPAddress = 'fe80::1' }
+            & $script -Config (New-SiteConfig -Extra @{ Bindings = @($binding) })
+
+            Should -Invoke New-WebBinding -Times 0 -Exactly
+        }
+
+        It 'corrects the sslFlags of an existing binding' {
+            Mock Get-WebBinding { New-FakeBinding -SslFlags 0 }
+            $binding = [pscustomobject]@{ Protocol = 'https'; Port = 443; HostHeader = 'shop.local'; SslFlags = 1 }
+            & $script -Config (New-SiteConfig -Extra @{ Bindings = @($binding) })
+
+            Should -Invoke Set-WebBinding -Times 1 -Exactly -ParameterFilter { $BindingInformation -eq '*:443:shop.local' -and $PropertyName -eq 'sslFlags' -and $Value -eq 1 }
+            Should -Invoke New-WebBinding -Times 0 -Exactly
+        }
+
+        It 'leaves sslFlags alone when they match, also when IIS returns them as a name' {
+            Mock Get-WebBinding { New-FakeBinding -SslFlags 'Sni' }
+            $binding = [pscustomobject]@{ Protocol = 'https'; Port = 443; HostHeader = 'shop.local'; SslFlags = 1 }
+            & $script -Config (New-SiteConfig -Extra @{ Bindings = @($binding) })
+
+            Should -Invoke Set-WebBinding -Times 0 -Exactly
+        }
+    }
+
+    Context 'https certificates (review I5)' {
+
+        BeforeEach {
+            $thumb = 'A909502DD82AE41433E6F83886B00D4277A32A7B'
+            $other = '1111111111111111111111111111111111111111'
+            $iis.SiteExists = $true
+            Mock Get-Item { [pscustomobject]@{ physicalPath = (Join-Path $TestDrive 'site1'); applicationPool = 'Pool1' } } -ParameterFilter { "$Path" -like 'IIS:*' }
+            Mock Get-ChildItem { New-FakeCertificate -Thumbprint $thumb } -ParameterFilter { "$Path" -eq 'Cert:\LocalMachine\My' }
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+        }
+
+        It 'binds the certificate given by thumbprint, ignoring spaces and invisible characters' {
+            $existing = New-FakeBinding
+            Mock Get-WebBinding { $existing }
+            $spaced = ([char]0x200E) + 'a9 09 50 2d d8 2a e4 14 33 e6 f8 38 86 b0 0d 42 77 a3 2a 7b'
+            $binding = [pscustomobject]@{ Protocol = 'https'; Port = 443; HostHeader = 'shop.local'; CertificateThumbprint = $spaced }
+            & $script -Config (New-SiteConfig -Extra @{ Bindings = @($binding) })
+
+            $existing.Calls | Should -Be @("add $thumb My")
+            $WinDSCRunResults[0].Status | Should -Be 'Changed'
+        }
+
+        It 'does nothing when the certificate is already bound' {
+            $existing = New-FakeBinding -Hash $thumb.ToLowerInvariant() -Store 'MY'
+            Mock Get-WebBinding { $existing }
+            $binding = [pscustomobject]@{ Protocol = 'https'; Port = 443; HostHeader = 'shop.local'; CertificateThumbprint = $thumb }
+            & $script -Config (New-SiteConfig -Extra @{ Bindings = @($binding) })
+
+            $existing.Calls.Count | Should -Be 0
+            $WinDSCRunResults[0].Status | Should -Be 'Unchanged'
+        }
+
+        It 'replaces a different certificate' {
+            $existing = New-FakeBinding -Hash $other -Store 'My'
+            Mock Get-WebBinding { $existing }
+            $binding = [pscustomobject]@{ Protocol = 'https'; Port = 443; HostHeader = 'shop.local'; CertificateThumbprint = $thumb }
+            & $script -Config (New-SiteConfig -Extra @{ Bindings = @($binding) })
+
+            $existing.Calls | Should -Be @('remove', "add $thumb My")
+            ($WinDSCRunResults[0].Changes -join "`n") | Should -Match "Replaced the certificate .*$other"
+        }
+
+        It 'picks the valid certificate with a private key that expires last by subject' {
+            Mock Get-ChildItem {
+                New-FakeCertificate -Thumbprint 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' -Subject 'CN=shop.local, O=Shop' -DaysLeft 30
+                New-FakeCertificate -Thumbprint 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' -Subject 'CN=shop.local' -DaysLeft 400
+                New-FakeCertificate -Thumbprint 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC' -Subject 'CN=shop.local' -DaysLeft 900 -HasPrivateKey $false
+                New-FakeCertificate -Thumbprint 'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD' -Subject 'CN=shop.local' -DaysLeft -1
+                New-FakeCertificate -Thumbprint 'EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE' -Subject 'CN=shop.local.evil' -DaysLeft 999
+            } -ParameterFilter { "$Path" -eq 'Cert:\LocalMachine\WebHosting' }
+            $existing = New-FakeBinding
+            Mock Get-WebBinding { $existing }
+            $binding = [pscustomobject]@{ Protocol = 'https'; Port = 443; HostHeader = 'shop.local'; CertificateSubject = 'shop.local'; CertificateStore = 'WebHosting' }
+            & $script -Config (New-SiteConfig -Extra @{ Bindings = @($binding) })
+
+            $existing.Calls | Should -Be @('add BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB WebHosting')
+        }
+
+        It 'binds the certificate to a binding it has just added' {
+            $added = New-FakeBinding
+            $state = @{ Added = $false }
+            Mock Get-WebBinding { if ($state.Added) { $added } }
+            Mock New-WebBinding { $state.Added = $true }
+            $binding = [pscustomobject]@{ Protocol = 'https'; Port = 443; HostHeader = 'shop.local'; CertificateThumbprint = $thumb }
+            & $script -Config (New-SiteConfig -Extra @{ Bindings = @($binding) })
+
+            Should -Invoke New-WebBinding -Times 1 -Exactly
+            $added.Calls | Should -Be @("add $thumb My")
+        }
+
+        It 'fails when the certificate is not in the store' {
+            Mock Get-ChildItem {} -ParameterFilter { "$Path" -eq 'Cert:\LocalMachine\My' }
+            Mock Get-WebBinding { New-FakeBinding }
+            $binding = [pscustomobject]@{ Protocol = 'https'; Port = 443; HostHeader = 'shop.local'; CertificateThumbprint = $thumb }
+            & $script -Config (New-SiteConfig -Extra @{ Bindings = @($binding) }) 3>$null
+
+            $WinDSCRunResults[0].Status | Should -Be 'Failed'
+            ($WinDSCRunResults[0].Errors -join "`n") | Should -Match "No certificate with thumbprint $thumb"
+        }
+
+        It 'under -WhatIf reports a missing certificate as a change, since Certificates may import it' {
+            Mock Get-ChildItem {} -ParameterFilter { "$Path" -eq 'Cert:\LocalMachine\My' }
+            Mock Get-WebBinding { New-FakeBinding }
+            $binding = [pscustomobject]@{ Protocol = 'https'; Port = 443; HostHeader = 'shop.local'; CertificateThumbprint = $thumb }
+            & $script -Config (New-SiteConfig -Extra @{ Bindings = @($binding) }) -WhatIf
+
+            $WinDSCRunResults[0].Status | Should -Be 'Changed'
+            ($WinDSCRunResults[0].Changes -join "`n") | Should -Match 'not in LocalMachine\\My yet'
+        }
+
+        It 'changes nothing under -WhatIf' {
+            $existing = New-FakeBinding
+            Mock Get-WebBinding { $existing }
+            $binding = [pscustomobject]@{ Protocol = 'https'; Port = 443; HostHeader = 'shop.local'; CertificateThumbprint = $thumb }
+            & $script -Config (New-SiteConfig -Extra @{ Bindings = @($binding) }) -WhatIf
+
+            $existing.Calls.Count | Should -Be 0
+            ($WinDSCRunResults[0].Changes -join "`n") | Should -Match "Bound certificate $thumb"
+        }
+    }
+
+    Context 'bindings that are not in the configuration (review B18)' {
+
+        BeforeEach {
+            $iis.SiteExists = $true
+            Mock Get-Item { [pscustomobject]@{ physicalPath = (Join-Path $TestDrive 'site1'); applicationPool = 'Pool1' } } -ParameterFilter { "$Path" -like 'IIS:*' }
+            Mock Get-WebBinding {
+                [pscustomobject]@{ protocol = 'http'; bindingInformation = '*:80:site1.local' }
+                [pscustomobject]@{ protocol = 'http'; bindingInformation = '*:8080:old.local' }
+            }
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+        }
+
+        It 'leaves them in place by default' {
+            & $script -Config (New-SiteConfig)
+
+            Should -Invoke Remove-WebBinding -Times 0 -Exactly
+            $WinDSCRunResults[0].Status | Should -Be 'Unchanged'
+        }
+
+        It 'removes them with RemoveUnlistedBindings' {
+            & $script -Config (New-SiteConfig -Extra @{ RemoveUnlistedBindings = $true })
+
+            Should -Invoke Remove-WebBinding -Times 1 -Exactly -ParameterFilter { $InputObject.bindingInformation -eq '*:8080:old.local' }
+            ($WinDSCRunResults[0].Changes -join "`n") | Should -Match 'Removed binding http old.local:8080'
+        }
+
+        It 'removes nothing under -WhatIf' {
+            & $script -Config (New-SiteConfig -Extra @{ RemoveUnlistedBindings = $true }) -WhatIf
+
+            Should -Invoke Remove-WebBinding -Times 0 -Exactly
+            ($WinDSCRunResults[0].Changes -join "`n") | Should -Match 'Removed binding http old.local:8080'
+        }
+
+        It 'never removes every binding because the list is empty' {
+            & $script -Config (New-SiteConfig -Extra @{ RemoveUnlistedBindings = $true; Bindings = @() }) 3>$null
+
+            Should -Invoke Remove-WebBinding -Times 0 -Exactly
+            $WinDSCRunResults[0].Status | Should -Be 'Failed'
+        }
+    }
+
+    Context 'virtual directories (review I5)' {
+
+        BeforeEach {
+            $iis.SiteExists = $true
+            Mock Get-Item { [pscustomobject]@{ physicalPath = (Join-Path $TestDrive 'site1'); applicationPool = 'Pool1' } } -ParameterFilter { "$Path" -like 'IIS:*' }
+            Mock New-WebVirtualDirectory {}
+            Mock Remove-WebVirtualDirectory {}
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+        }
+
+        It 'creates a missing virtual directory of the site and its folder' {
+            Mock Get-Item {} -ParameterFilter { "$Path" -eq 'IIS:\Sites\Site1\images' }
+            $folder = Join-Path $TestDrive 'images'
+            & $script -Config (New-SiteConfig -Extra @{ VirtualDirectories = @([pscustomobject]@{ Name = 'images'; PhysicalPath = $folder }) })
+
+            Should -Invoke New-WebVirtualDirectory -Times 1 -Exactly -ParameterFilter { $Site -eq 'Site1' -and $Name -eq 'images' -and $PhysicalPath -eq $folder -and -not $Application }
+            Test-Path $folder | Should -BeTrue
+        }
+
+        It 'creates a virtual directory over a physical folder of the same name' {
+            Mock Get-Item { [pscustomobject]@{ FullName = 'C:\x' } } -ParameterFilter { "$Path" -eq 'IIS:\Sites\Site1\images' }
+            & $script -Config (New-SiteConfig -Extra @{ VirtualDirectories = @([pscustomobject]@{ Name = 'images'; PhysicalPath = (Join-Path $TestDrive 'images') }) })
+
+            Should -Invoke New-WebVirtualDirectory -Times 1 -Exactly
+        }
+
+        It 'creates a virtual directory of an application' {
+            Mock Test-Path { $true } -ParameterFilter { "$Path" -like 'IIS:*' }
+            Mock Get-Item { [pscustomobject]@{ physicalPath = (Join-Path $TestDrive 'api'); applicationPool = 'Pool1' } } -ParameterFilter { "$Path" -like 'IIS:\Sites\Site1/api' }
+            Mock Get-Item {} -ParameterFilter { "$Path" -eq 'IIS:\Sites\Site1\api\docs' }
+            $app = [pscustomobject]@{ Name = 'api'; ContentPath = (Join-Path $TestDrive 'api'); AppPool = 'Pool1'; VirtualDirectories = @([pscustomobject]@{ Name = 'docs'; PhysicalPath = (Join-Path $TestDrive 'docs') }) }
+            & $script -Config (New-SiteConfig -Extra @{ WebApps = @($app) })
+
+            Should -Invoke New-WebVirtualDirectory -Times 1 -Exactly -ParameterFilter { $Application -eq 'api' -and $Name -eq 'docs' }
+        }
+
+        It 'updates the physical path of an existing virtual directory' {
+            Mock Get-Item { [pscustomobject]@{ ElementTagName = 'virtualDirectory'; physicalPath = 'C:\old' } } -ParameterFilter { "$Path" -eq 'IIS:\Sites\Site1\images' }
+            $folder = Join-Path $TestDrive 'images'
+            & $script -Config (New-SiteConfig -Extra @{ VirtualDirectories = @([pscustomobject]@{ Name = 'images'; PhysicalPath = $folder }) })
+
+            Should -Invoke Set-ItemProperty -Times 1 -Exactly -ParameterFilter { $Path -eq 'IIS:\Sites\Site1\images' -and $Name -eq 'physicalPath' -and $Value -eq $folder }
+            Should -Invoke New-WebVirtualDirectory -Times 0 -Exactly
+        }
+
+        It 'removes a virtual directory with Ensure = Absent' {
+            Mock Get-Item { [pscustomobject]@{ ElementTagName = 'virtualDirectory'; physicalPath = 'C:\old' } } -ParameterFilter { "$Path" -eq 'IIS:\Sites\Site1\old' }
+            & $script -Config (New-SiteConfig -Extra @{ VirtualDirectories = @([pscustomobject]@{ Name = 'old'; Ensure = 'Absent' }) })
+
+            Should -Invoke Remove-WebVirtualDirectory -Times 1 -Exactly -ParameterFilter { $Site -eq 'Site1' -and $Application -eq '\' -and $Name -eq 'old' }
+        }
+
+        It 'refuses to treat an application as a virtual directory' {
+            Mock Get-Item { [pscustomobject]@{ ElementTagName = 'application' } } -ParameterFilter { "$Path" -eq 'IIS:\Sites\Site1\api' }
+            & $script -Config (New-SiteConfig -Extra @{ VirtualDirectories = @([pscustomobject]@{ Name = 'api'; Ensure = 'Absent' }) }) 3>$null
+
+            Should -Invoke Remove-WebVirtualDirectory -Times 0 -Exactly
+            $WinDSCRunResults[0].Status | Should -Be 'Failed'
         }
     }
 

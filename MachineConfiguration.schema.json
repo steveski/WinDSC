@@ -226,8 +226,55 @@
           "minLength": 1
         },
         "Port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-        "HostHeader": { "type": "string" }
+        "HostHeader": { "type": "string" },
+        "IPAddress": {
+          "description": "The address to listen on: * (default) for all addresses, or an IPv4 or IPv6 address of this server.",
+          "type": "string",
+          "minLength": 1
+        },
+        "SslFlags": {
+          "description": "https only. 0 = none (default for a new binding), 1 = SNI (Server Name Indication; needs HostHeader), 2 = central certificate store, 3 = both. Left unchanged when omitted.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 127
+        },
+        "CertificateThumbprint": {
+          "description": "https only. Thumbprint of the certificate in Cert:\\LocalMachine\\<CertificateStore>. Spaces are ignored.",
+          "type": "string",
+          "minLength": 1
+        },
+        "CertificateSubject": {
+          "description": "https only, instead of CertificateThumbprint. Subject or CN of the certificate, e.g. www.example.com. The valid certificate with a private key that expires last is used, so a renewed certificate is picked up on the next run.",
+          "type": "string",
+          "minLength": 1
+        },
+        "CertificateStore": {
+          "description": "https only. Store under Cert:\\LocalMachine: My (default; Certificates are imported here) or WebHosting.",
+          "type": "string",
+          "minLength": 1
+        }
       }
+    },
+
+    "virtualDirectory": {
+      "type": "object",
+      "required": ["Name"],
+      "additionalProperties": false,
+      "patternProperties": { "^_": {} },
+      "properties": {
+        "Name": {
+          "description": "Path under the site or application, e.g. images for /images.",
+          "type": "string",
+          "minLength": 1
+        },
+        "Ensure": {
+          "$ref": "#/definitions/ensure",
+          "description": "Absent removes the virtual directory; its folder is kept."
+        },
+        "PhysicalPath": { "type": "string", "minLength": 1 }
+      },
+      "if": { "$ref": "#/definitions/isAbsent" },
+      "else": { "required": ["PhysicalPath"] }
     },
 
     "advancedSettings": {
@@ -269,6 +316,14 @@
           "type": "array",
           "items": { "$ref": "#/definitions/binding" }
         },
+        "RemoveUnlistedBindings": {
+          "description": "true removes bindings of this site that are not in Bindings. Default false: they are left in place.",
+          "type": "boolean"
+        },
+        "VirtualDirectories": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/virtualDirectory" }
+        },
         "FailedRequestTracing": {
           "type": "object",
           "additionalProperties": false,
@@ -305,6 +360,10 @@
         "AppPool": { "type": "string", "minLength": 1 },
         "AdvancedSettings": { "$ref": "#/definitions/advancedSettings" },
         "MachineKeys": { "$ref": "#/definitions/machineKeys" },
+        "VirtualDirectories": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/virtualDirectory" }
+        },
         "Bindings": {
           "description": "Not used: applications use their site's bindings.",
           "type": "array"

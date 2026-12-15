@@ -339,3 +339,40 @@ function Complete-WinDSCResult {
 
     Write-Verbose ("{0} '{1}': {2}" -f $Result.Resource, $Result.Name, $Result.Status)
 }
+
+# Returns a certificate thumbprint as 40 upper-case hex digits. Thumbprints copied from
+# the certificate dialog contain spaces and an invisible left-to-right mark, which made
+# an exact comparison fail. Returns $null when the value is not a SHA-1 thumbprint.
+function ConvertTo-WinDSCThumbprint {
+    param ([string]$Thumbprint)
+
+    $clean = ($Thumbprint -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
+    if ($clean.Length -ne 40) { return $null }
+    $clean
+}
+
+# A binding's identity as IIS sees it: protocol, IP address, port and host name.
+# "*", "" and "0.0.0.0" all mean every address; host names are case-insensitive.
+function Get-WinDSCBindingKey {
+    param (
+        [string]$Protocol,
+        [string]$IPAddress,
+        [string]$Port,
+        [string]$HostHeader
+    )
+
+    $address = if ([string]::IsNullOrWhiteSpace($IPAddress) -or $IPAddress -eq '0.0.0.0') { '*' } else { $IPAddress.Trim('[', ']').ToLowerInvariant() }
+    $hostName = if ($HostHeader) { $HostHeader.ToLowerInvariant() } else { '' }
+    '{0}/{1}/{2}/{3}' -f "$Protocol".ToLowerInvariant(), $address, $Port, $hostName
+}
+
+# Splits an IIS bindingInformation string ("IP:Port:Host", where an IPv6 address is in
+# brackets and may contain ':') into IPAddress, Port and HostHeader. Returns $null for
+# formats without a port in the middle, such as net.tcp's "808:*".
+function ConvertFrom-WinDSCBindingInformation {
+    param ([string]$BindingInformation)
+
+    if ($BindingInformation -match '^(?<ip>.*):(?<port>\d+):(?<host>[^:]*)$') {
+        [pscustomobject]@{ IPAddress = $Matches.ip; Port = $Matches.port; HostHeader = $Matches.host }
+    }
+}

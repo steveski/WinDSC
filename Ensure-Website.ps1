@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-    Ensures an IIS Website and its Web Applications exist with specified settings.
-    Supports -WhatIf.
+    Ensures an IIS Website and its Web Applications exist with specified settings:
+    bindings (with the certificate of an https binding), settings, machine keys,
+    applications and virtual directories. Supports -WhatIf.
 
 .PARAMETER Config
     A hashtable or custom object containing the Website configuration, or a hashtable
@@ -85,6 +86,194 @@ function Invoke-MachineKeyList {
     }
 }
 
+# Converts an sslFlags value (a number, or names such as "Sni" as IIS sometimes
+# returns them) to a number: 1 = SNI, 2 = central certificate store.
+function ConvertTo-SslFlagValue {
+    param ([object]$Value)
+
+    if ($null -eq $Value -or "$Value" -eq '') { return 0 }
+    $number = 0
+    if ([int]::TryParse("$Value", [ref]$number)) { return $number }
+    $names = @{ none = 0; sni = 1; centralcertstore = 2; disablehttp2 = 4; disableocspstp = 8; disablequic = 16; disabletls13overtcp = 32; disablelegacytls = 64 }
+    $total = 0
+    foreach ($name in "$Value" -split '[,\s]+') {
+        if ($name -and $names.ContainsKey($name.ToLowerInvariant())) { $total = $total -bor $names[$name.ToLowerInvariant()] }
+    }
+    $total
+}
+
+# The site's bindings, each with its key (Get-WinDSCBindingKey) and a label for messages.
+function Get-SiteBindingList {
+    param ([string]$SiteName)
+
+    foreach ($binding in @(Get-WebBinding -Name $SiteName)) {
+        if (-not $binding) { continue }
+        $info = ConvertFrom-WinDSCBindingInformation -BindingInformation $binding.bindingInformation
+        if ($info) {
+            $key = Get-WinDSCBindingKey -Protocol $binding.protocol -IPAddress $info.IPAddress -Port $info.Port -HostHeader $info.HostHeader
+            $label = Format-BindingLabel -Protocol $binding.protocol -IPAddress $info.IPAddress -Port $info.Port -HostHeader $info.HostHeader
+        } else {
+            $key = ('{0}/{1}' -f $binding.protocol, $binding.bindingInformation).ToLowerInvariant()
+            $label = '{0} {1}' -f $binding.protocol, $binding.bindingInformation
+        }
+        [pscustomobject]@{ Key = $key; Label = $label; Binding = $binding }
+    }
+}
+
+function Format-BindingLabel {
+    param ([string]$Protocol, [string]$IPAddress, [string]$Port, [string]$HostHeader)
+
+    $label = '{0} {1}:{2}' -f $Protocol, $HostHeader, $Port
+    if ($IPAddress -and $IPAddress -notin @('*', '0.0.0.0')) { $label += " on $IPAddress" }
+    $label
+}
+
+# Finds the certificate for an https binding in Cert:\LocalMachine\<store>: by thumbprint,
+# or by subject (the valid certificate with a private key that expires last, so a renewed
+# certificate is picked up on the next run).
+function Find-BindingCertificate {
+    param ([object]$Binding, [string]$StoreName)
+
+    $certificates = @(Get-ChildItem -Path "Cert:\LocalMachine\$StoreName" -ErrorAction Stop)
+    if ($Binding.CertificateThumbprint) {
+        $thumbprint = ConvertTo-WinDSCThumbprint -Thumbprint $Binding.CertificateThumbprint
+        return $certificates | Where-Object { $_.Thumbprint -eq $thumbprint } | Select-Object -First 1
+    }
+
+    $subject = "$($Binding.CertificateSubject)"
+    $pattern = '^CN=' + [regex]::Escape($subject) + '(,|$)'
+    $now = Get-Date
+    $certificates |
+        Where-Object { $_.HasPrivateKey -and $_.NotBefore -le $now -and $_.NotAfter -gt $now -and ($_.Subject -eq $subject -or $_.Subject -match $pattern) } |
+        Sort-Object -Property NotAfter -Descending |
+        Select-Object -First 1
+}
+
+# Makes the https binding use the configured certificate. $Current is the binding as it
+# was before this run, or $null if it was added just now.
+function Set-BindingCertificate {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param (
+        [object]$Result,
+        [object]$Binding,
+        [object]$Current,
+        [string]$SiteName,
+        [string]$Key,
+        [string]$Label
+    )
+
+    $storeName = if ($Binding.CertificateStore) { "$($Binding.CertificateStore)" } else { 'My' }
+    $wanted = if ($Binding.CertificateThumbprint) { "thumbprint $(ConvertTo-WinDSCThumbprint -Thumbprint $Binding.CertificateThumbprint)" } else { "subject '$($Binding.CertificateSubject)' (valid, with a private key)" }
+
+    try {
+        $certificate = Find-BindingCertificate -Binding $Binding -StoreName $storeName
+    } catch {
+        Add-WinDSCFailure -Result $Result -Message "Cannot read Cert:\LocalMachine\$storeName for binding ${Label}: $($_.Exception.Message)"
+        return
+    }
+
+    if (-not $certificate) {
+        if ($WhatIfPreference) {
+            # The certificate may be imported earlier in a real run (Certificates).
+            Add-WinDSCChange -Result $Result -Description "Bind the certificate with $wanted to binding $Label (it is not in LocalMachine\$storeName yet)"
+        } else {
+            Add-WinDSCFailure -Result $Result -Message "No certificate with $wanted in Cert:\LocalMachine\$storeName for binding $Label."
+        }
+        return
+    }
+    if (-not $certificate.HasPrivateKey) {
+        Add-WinDSCFailure -Result $Result -Message "Certificate $($certificate.Thumbprint) for binding $Label has no private key."
+        return
+    }
+
+    $currentHash = if ($Current) { "$($Current.certificateHash)".ToUpperInvariant() } else { '' }
+    $currentStore = if ($Current) { "$($Current.certificateStoreName)" } else { '' }
+    if ($currentHash -eq $certificate.Thumbprint -and (-not $currentStore -or $currentStore -eq $storeName)) {
+        return
+    }
+
+    $description = if ($currentHash) {
+        "Replaced the certificate of binding $Label ($currentHash) with $($certificate.Thumbprint) ($($certificate.Subject))"
+    } else {
+        "Bound certificate $($certificate.Thumbprint) ($($certificate.Subject)) to binding $Label"
+    }
+    if ($PSCmdlet.ShouldProcess($SiteName, $description)) {
+        try {
+            $target = $Current
+            if (-not $target) {
+                $target = (Get-SiteBindingList -SiteName $SiteName | Where-Object { $_.Key -eq $Key } | Select-Object -First 1).Binding
+            }
+            if (-not $target) { throw "the binding was not found after it was added" }
+            if ($currentHash) { $target.RemoveSslCertificate() }
+            $target.AddSslCertificate($certificate.Thumbprint, $storeName)
+        } catch {
+            Add-WinDSCFailure -Result $Result -Message "Failed to bind certificate $($certificate.Thumbprint) to binding ${Label}: $($_.Exception.Message)"
+            return
+        }
+    }
+    Add-WinDSCChange -Result $Result -Description $description
+}
+
+# Ensures the virtual directories of the site root ($Application empty) or of an application.
+function Invoke-VirtualDirectoryList {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param (
+        [object]$Result,
+        [object]$Directories,
+        [string]$SiteName,
+        [string]$Application
+    )
+
+    foreach ($directory in @($Directories)) {
+        if (-not $directory -or -not $directory.Name) { continue }
+
+        $name = "$($directory.Name)".Trim('/')
+        $parentPath = if ($Application) { "IIS:\Sites\$SiteName\$($Application -replace '/', '\')" } else { "IIS:\Sites\$SiteName" }
+        $itemPath = "$parentPath\$($name -replace '/', '\')"
+        $label = "virtual directory '/" + ((@($Application, $name) | Where-Object { $_ }) -join '/') + "'"
+        $ensure = if ($directory.Ensure) { $directory.Ensure } else { 'Present' }
+
+        # The IIS: drive also shows physical folders under the content folder, so only an
+        # item whose element is virtualDirectory counts.
+        $item = Get-Item -Path $itemPath -ErrorAction SilentlyContinue
+        $tag = if ($item) { "$($item.ElementTagName)" } else { '' }
+        if ($tag -eq 'application') {
+            Add-WinDSCFailure -Result $Result -Message "Cannot manage $label on site '$SiteName': that path is an application."
+            continue
+        }
+        $exists = $tag -eq 'virtualDirectory'
+
+        if ($ensure -eq 'Absent') {
+            if ($exists) {
+                $description = "Removed $label"
+                if ($PSCmdlet.ShouldProcess($SiteName, $description)) {
+                    $applicationName = if ($Application) { $Application } else { '\' }
+                    Remove-WebVirtualDirectory -Site $SiteName -Application $applicationName -Name $name
+                }
+                Add-WinDSCChange -Result $Result -Description $description
+            }
+            continue
+        }
+
+        if (-not $exists) {
+            $description = "Created $label -> $($directory.PhysicalPath)"
+            if ($PSCmdlet.ShouldProcess($SiteName, $description)) {
+                if (-not (Test-Path $directory.PhysicalPath)) { New-Item -Path $directory.PhysicalPath -ItemType Directory -Force | Out-Null }
+                $params = @{ Site = $SiteName; Name = $name; PhysicalPath = $directory.PhysicalPath }
+                if ($Application) { $params.Application = $Application }
+                New-WebVirtualDirectory @params | Out-Null
+            }
+            Add-WinDSCChange -Result $Result -Description $description
+        } elseif ($item.physicalPath -ne $directory.PhysicalPath) {
+            $description = "Set physicalPath of $label from '$($item.physicalPath)' to '$($directory.PhysicalPath)'"
+            if ($PSCmdlet.ShouldProcess($SiteName, $description)) {
+                Set-ItemProperty -Path $itemPath -Name physicalPath -Value $directory.PhysicalPath
+            }
+            Add-WinDSCChange -Result $Result -Description $description
+        }
+    }
+}
+
 # Server-wide settings (IISServerAdvancedSettings)
 if ($Config.IISServerAdvancedSettings) {
     Write-Verbose "Applying IIS Server Advanced Settings"
@@ -146,6 +335,7 @@ if (-not (Test-Path $sitePath)) {
     # Empty (not "*") = all host names; this is also how the bindings check below
     # represents "no host header", so the created binding is recognised there.
     $hostHeader = if ($firstBinding.HostHeader) { $firstBinding.HostHeader } else { "" }
+    $ipAddress = if ($firstBinding.IPAddress) { $firstBinding.IPAddress } else { "*" }
 
     if ($PSCmdlet.ShouldProcess($siteName, "Create website")) {
         Write-Verbose "Website does not exist. Creating: $siteName"
@@ -158,13 +348,16 @@ if (-not (Test-Path $sitePath)) {
         $newSiteParams = @{
             Name            = $siteName
             Port            = $port
-            IPAddress       = "*"
+            IPAddress       = $ipAddress
             HostHeader      = $hostHeader
             PhysicalPath    = $Config.ContentPath
             ApplicationPool = $Config.AppPool
             Force           = $true
         }
-        if ($protocol -eq "https") { $newSiteParams.Ssl = $true }
+        if ($protocol -eq "https") {
+            $newSiteParams.Ssl = $true
+            if ($null -ne $firstBinding.SslFlags) { $newSiteParams.SslFlags = [int]$firstBinding.SslFlags }
+        }
 
         New-Website @newSiteParams | Out-Null
 
@@ -206,63 +399,66 @@ if (-not (Test-Path $sitePath)) {
 }
 
 # 2. Ensure Bindings
-# Missing bindings are added. Bindings that are not in the configuration are reported
-# with -Verbose but not removed (see docs/CODE_REVIEW.md B18 / I5).
-$existingBindings = Get-WebBinding -Name $siteName
+# A binding is identified by protocol, IP address, port and host name. Missing bindings
+# are added, sslFlags are corrected, and an https binding with CertificateThumbprint or
+# CertificateSubject gets that certificate. Bindings that are not in the configuration
+# are removed only with RemoveUnlistedBindings; otherwise they are reported with -Verbose.
+$existingBindings = @(Get-SiteBindingList -SiteName $siteName)
+$desiredKeys = @{}
 
-# Keep track of which bindings should exist based on config
-$desiredBindings = @()
+foreach ($binding in @($Config.Bindings)) {
+    if (-not $binding) { continue }
 
-foreach ($binding in $Config.Bindings) {
-    if ($binding -is [System.Management.Automation.PSCustomObject]) {
-        # if it's a parsed object from JSON
-        $protocol = $binding.Protocol
-        $port = $binding.Port
-        $hostHeader = $binding.HostHeader
-    } else {
-        # if it's a hashtable
-        $protocol = $binding["Protocol"]
-        $port = $binding["Port"]
-        $hostHeader = $binding["HostHeader"]
+    # Property access works for both JSON objects and hashtables.
+    $protocol = "$($binding.Protocol)"
+    $port = $binding.Port
+    if (-not ($protocol -and $port)) { continue }
+    $hostHeader = if ($binding.HostHeader) { "$($binding.HostHeader)" } else { "" }
+    $ipAddress = if ($binding.IPAddress) { "$($binding.IPAddress)" } else { "*" }
+
+    $key = Get-WinDSCBindingKey -Protocol $protocol -IPAddress $ipAddress -Port $port -HostHeader $hostHeader
+    $label = Format-BindingLabel -Protocol $protocol -IPAddress $ipAddress -Port $port -HostHeader $hostHeader
+    $desiredKeys[$key] = $true
+    $current = ($existingBindings | Where-Object { $_.Key -eq $key } | Select-Object -First 1).Binding
+
+    if (-not $current) {
+        $description = "Added binding $label"
+        if ($PSCmdlet.ShouldProcess($siteName, $description)) {
+            $newBindingParams = @{ Name = $siteName; Protocol = $protocol; Port = $port; IPAddress = $ipAddress }
+            if ($hostHeader) { $newBindingParams.HostHeader = $hostHeader }
+            if ($null -ne $binding.SslFlags) { $newBindingParams.SslFlags = [int]$binding.SslFlags }
+            New-WebBinding @newBindingParams
+        }
+        Add-WinDSCChange -Result $result -Description $description
+    } elseif ($null -ne $binding.SslFlags -and (ConvertTo-SslFlagValue $current.sslFlags) -ne [int]$binding.SslFlags) {
+        $description = "Set sslFlags of binding {0} from {1} to {2}" -f $label, (ConvertTo-SslFlagValue $current.sslFlags), [int]$binding.SslFlags
+        if ($PSCmdlet.ShouldProcess($siteName, $description)) {
+            Set-WebBinding -Name $siteName -BindingInformation $current.bindingInformation -PropertyName sslFlags -Value ([int]$binding.SslFlags)
+        }
+        Add-WinDSCChange -Result $result -Description $description
     }
 
-    if (-not $hostHeader) { $hostHeader = "" }
-
-    # Store a normalized form to compare later
-    $desiredBindings += "$protocol`:$port`:$hostHeader"
-
-    # Check if binding exists
-    if ($protocol -and $port) {
-        $exists = Get-WebBinding -Name $siteName -Protocol $protocol -Port $port -HostHeader $hostHeader
-        if (-not $exists) {
-            $description = "Added binding {0} {1}:{2}" -f $protocol, $hostHeader, $port
-            if ($PSCmdlet.ShouldProcess($siteName, $description)) {
-                if ([string]::IsNullOrWhiteSpace($hostHeader)) {
-                    New-WebBinding -Name $siteName -Protocol $protocol -Port $port -IPAddress "*"
-                } else {
-                    New-WebBinding -Name $siteName -Protocol $protocol -Port $port -HostHeader $hostHeader -IPAddress "*"
-                }
-            }
-            Add-WinDSCChange -Result $result -Description $description
-        }
+    if ($protocol -eq 'https' -and ($binding.CertificateThumbprint -or $binding.CertificateSubject)) {
+        Set-BindingCertificate -Result $result -Binding $binding -Current $current -SiteName $siteName -Key $key -Label $label
     }
 }
 
-foreach ($exBind in @($existingBindings)) {
-    if (-not $exBind) { continue }
+foreach ($existing in $existingBindings) {
+    if ($desiredKeys.ContainsKey($existing.Key)) { continue }
 
-    # IIS module returns bindings with bindingInformation like "IP:Port:HostHeader"
-    $exBindInfoParts = $exBind.bindingInformation -split ":"
-    $exPort = $exBindInfoParts[1]
-    $exHostHeader = $exBindInfoParts[2]
-    $exProtocol = $exBind.protocol
-
-    if (-not $exHostHeader) { $exHostHeader = "" }
-    if (-not $exPort) { $exPort = 80 } # Fallback port
-
-    # -contains is case-insensitive, like IIS host names
-    if ($desiredBindings -notcontains "$exProtocol`:$exPort`:$exHostHeader") {
-        Write-Verbose ("Binding {0} {1}:{2} on '{3}' is not in the configuration; leaving it in place." -f $exProtocol, $exHostHeader, $exPort, $siteName)
+    if ($Config.RemoveUnlistedBindings -eq $true) {
+        if ($desiredKeys.Count -eq 0) {
+            # Never leave a site without any binding because of an empty list.
+            Add-WinDSCFailure -Result $result -Message "RemoveUnlistedBindings is set but no bindings are configured, so binding $($existing.Label) was kept."
+            continue
+        }
+        $description = "Removed binding $($existing.Label), which is not in the configuration"
+        if ($PSCmdlet.ShouldProcess($siteName, $description)) {
+            $existing.Binding | Remove-WebBinding
+        }
+        Add-WinDSCChange -Result $result -Description $description
+    } else {
+        Write-Verbose ("Binding {0} on '{1}' is not in the configuration; leaving it in place (set RemoveUnlistedBindings to remove it)." -f $existing.Label, $siteName)
     }
 }
 
@@ -292,7 +488,12 @@ if ($Config.MachineKeys) {
     Invoke-MachineKeyList -Result $result -MachineKeyConfig $Config.MachineKeys -ConfigLocation $siteName
 }
 
-# 6. Web Applications
+# 6 Virtual directories of the site root
+if ($Config.VirtualDirectories) {
+    Invoke-VirtualDirectoryList -Result $result -Directories $Config.VirtualDirectories -SiteName $siteName
+}
+
+# 7. Web Applications
 foreach ($appConfig in @($Config.WebApps)) {
     if (-not $appConfig) { continue }
 
@@ -323,7 +524,7 @@ foreach ($appConfig in @($Config.WebApps)) {
 
         if (-not (Test-Path $fullPath)) {
             # Only under -WhatIf.
-            if ($appConfig.AdvancedSettings -or $appConfig.MachineKeys) {
+            if ($appConfig.AdvancedSettings -or $appConfig.MachineKeys -or $appConfig.VirtualDirectories) {
                 Add-WinDSCChange -Result $result -Description "Apply the configured settings to the new application $appName"
             }
             continue
@@ -355,6 +556,10 @@ foreach ($appConfig in @($Config.WebApps)) {
 
     if ($appConfig.MachineKeys) {
         Invoke-MachineKeyList -Result $result -MachineKeyConfig $appConfig.MachineKeys -ConfigLocation "$siteName/$appName"
+    }
+
+    if ($appConfig.VirtualDirectories) {
+        Invoke-VirtualDirectoryList -Result $result -Directories $appConfig.VirtualDirectories -SiteName $siteName -Application $appName
     }
 }
 

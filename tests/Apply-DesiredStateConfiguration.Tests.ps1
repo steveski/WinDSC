@@ -196,3 +196,25 @@ Describe 'Apply-DesiredStateConfiguration.ps1' {
         Test-Path -LiteralPath $dirA | Should -BeFalse
     }
 }
+
+Describe 'order of the resources (review B26)' {
+
+    It 'applies app pools, then certificates, then folders, then sites' {
+        # Read the order of the steps from the script: running it needs IIS.
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$null)
+        $steps = @($ast.FindAll({
+                    param($node)
+                    $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Invoke-WinDSCStep'
+                }, $true) | ForEach-Object {
+                $index = [array]::IndexOf(@($_.CommandElements | ForEach-Object { "$_" }), '-ScriptName')
+                $_.CommandElements[$index + 1].Value
+            })
+        # The first Ensure-Website.ps1 step is the server-wide settings; the last is the sites.
+        $position = @{}
+        for ($i = 0; $i -lt $steps.Count; $i++) { $position[$steps[$i]] = $i }
+
+        $position['Ensure-AppPool.ps1'] | Should -BeLessThan $position['Ensure-Certs.ps1']
+        $position['Ensure-Certs.ps1'] | Should -BeLessThan $position['Ensure-Directory.ps1']
+        $position['Ensure-Directory.ps1'] | Should -BeLessThan $position['Ensure-Website.ps1']
+    }
+}

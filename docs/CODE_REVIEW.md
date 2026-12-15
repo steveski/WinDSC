@@ -44,7 +44,7 @@ Severity: **Critical**: broken or unsafe now · **High**: wrong result or signif
 |---|---|---|
 | B16 | All scripts | ✅ **Fixed** (with I1). Helpers are called as `.\Ensure-*.ps1`, and certificates are read from `.\Certificates`. Running the script from any other folder fails. Use `& (Join-Path $PSScriptRoot 'Ensure-…ps1')`. |
 | B17 | `Apply-DesiredStateConfiguration.ps1` | ✅ **Fixed** (with I1: one policy, every failure is recorded per resource and the run continues; exit code 1 if anything failed). Exit status does not reflect the result. Per-resource failures are warnings, so the pipeline step is green even when nothing was applied. Some failures end the run (B9–B11, time zone, event log), while near-identical ones only warn. Error handling is inconsistent. |
-| B18 | `Ensure-Website.ps1:189-219` | Binding reconciliation does the comparison work, but removal is not enabled. Readme claims that extra bindings are removed. *Partly addressed:* bindings that are not in the configuration are now reported with `-Verbose`, but still not removed. |
+| B18 | `Ensure-Website.ps1:189-219` | ✅ **Fixed** (with I5): `"RemoveUnlistedBindings": true` on a site removes bindings that are not in the configuration; by default they are still only listed with `-Verbose`. An empty list never removes anything. Binding reconciliation does the comparison work, but removal is not enabled. Readme claims that extra bindings are removed. *Partly addressed:* bindings that are not in the configuration are now reported with `-Verbose`, but still not removed. |
 | B19 | `Ensure-Website.ps1:100, 102` | ✅ **Fixed**, except documentation. Machine keys are now written with `-PSPath IIS:\ -Location <site or site/app>`, like `AdvancedSettings`, and their values are never shown. Still open: `MachineKeys` is undocumented and overlaps with `AdvancedSettings`. |
 | B20 | `Ensure-Directory.ps1:131-142` | ✅ **Fixed** (with I1). `AddAccessRule` + `Set-Acl` run on every apply, so `$aclChanged` is always true. `Set-Acl` also re-writes the owner and can fail with *"The security identifier is not allowed to be the owner"*. Compare the existing rules first, and write with `(Get-Item $path).SetAccessControl($acl)` only when something actually changed. |
 | B21 | `Ensure-AppPool.ps1:137-141` | ✅ **Fixed** (the single account with I3). The identity and password are rewritten on **every** run, even when nothing changed. A configuration change to `processModel` can recycle the pool. Only one service account is supported per run. |
@@ -52,7 +52,7 @@ Severity: **Critical**: broken or unsafe now · **High**: wrong result or signif
 | B23 | `Convert-Tokens.ps1:84` | ✅ **Fixed.** The orchestrator now resolves tokens in memory, after parsing (I3), so values need no escaping. `Convert-Tokens.ps1` JSON-escapes values in `.json` files and writes UTF-8 without a BOM. Values are inserted without JSON escaping, so a `\` or `"` in a secret corrupts the JSON. Values are written back as UTF-8 with a BOM, which is fine for `ConvertFrom-Json` but surprises other tools. |
 | B24 | Pipeline `:45` and `:50` | The artifact is published only on `main`, but Deploy always runs, so a run from any other branch fails at download. `DownloadPipelineArtifact` with `buildType: specific` + empty `definition` is fragile. For the same run, use `buildType: 'current'` (deployment jobs also auto-download). Check `PublishPipelineArtifact@2`: the published task version is `@1`. |
 | B25 | `Export-IISConfiguration.ps1` | The output does not round-trip. Bindings are written as `BindingInformation`, only first-level applications are included, virtual directories are missed, and every default and read-only attribute is dumped. |
-| B26 | Orchestrator ordering | Directories run before app pools, so ACLs for `IIS AppPool\<pool>` fail on a first build. Certificates run after sites, so a certificate binding (if added) could not be satisfied in one pass. |
+| B26 | Orchestrator ordering | ✅ **Fixed** (with I5): the order is now app pools, certificates, directories, sites, hosts, event logs. A test reads the order from the script. Directories run before app pools, so ACLs for `IIS AppPool\<pool>` fail on a first build. Certificates run after sites, so a certificate binding (if added) could not be satisfied in one pass. |
 
 ### Low
 
@@ -117,6 +117,9 @@ Original proposal:
 Publish `MachineConfiguration.schema.json` and reference it with `"$schema"` so editors such as VS Code give autocompletion. Validate it in the build stage (`Test-Json -Schema` in PS 7 on the build agent). Also check before applying: duplicate machine names across blocks, sites pointing to pools that are not defined, and `Absent` entries without identifiers.
 
 ### I5. Complete the IIS model
+✅ **Mostly done.** Bindings are identified by protocol, IP address, port and host name, and take `IPAddress`, `SslFlags` and, for `https`, `CertificateThumbprint` or `CertificateSubject` (the valid certificate with a private key that expires last, so renewals are picked up) and `CertificateStore`. Certificates run before sites (B26). `RemoveUnlistedBindings` removes bindings not in the configuration (B18). Sites and applications take `VirtualDirectories`. Validation checks the new properties. App-pool `IdentityType` was done with I3, and per-site `system.webServer` sections already work as `AdvancedSettings` configuration paths. **Still to do:** the round-trip export (B25).
+
+Original proposal:
 - HTTPS bindings with `CertificateThumbprint`/`CertificateSubject`, `SslFlags` (SNI), and `IPAddress`. Process certificates **before** sites.
 - Optional strict mode for bindings (`"RemoveUnlisted": true`) that uses the existing dead code.
 - Virtual directories, per-site `system.webServer` sections (rewrite, headers, `requestFiltering`), and app-pool-level `IdentityType` (`ApplicationPoolIdentity`, `NetworkService`).
@@ -161,4 +164,5 @@ Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add
 4. ~~**I8 (ScriptAnalyzer + Pester)**~~ — done (integration tests still to do).
 5. ~~**I1**~~ — done (with B16, B17, B19–B21, B29, B30).
 6. ~~**I3**~~ — done (with B23, B31, V4).
-7. ~~**I4**~~ — done (with V8). Next: **I5** (HTTPS bindings, certificates before sites), then the remaining V items.
+7. ~~**I4**~~ — done (with V8).
+8. ~~**I5**~~ — done (with B18, B26), except the export (B25). Next: the remaining V items (V5, V6, V7, V10–V12), then B25.

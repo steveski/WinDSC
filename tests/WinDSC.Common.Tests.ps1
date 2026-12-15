@@ -126,3 +126,39 @@ Describe 'Set-WinDSCIISProperty hides secret values' {
         ($result.Changes -join "`n") | Should -Match "'True'"
     }
 }
+
+Describe 'binding and certificate helpers (review I5)' {
+
+    It 'normalises a thumbprint copied from the certificate dialog' {
+        $copied = ([char]0x200E) + 'a9 09 50 2d d8 2a e4 14 33 e6 f8 38 86 b0 0d 42 77 a3 2a 7b'
+        ConvertTo-WinDSCThumbprint -Thumbprint $copied | Should -Be 'A909502DD82AE41433E6F83886B00D4277A32A7B'
+    }
+
+    It 'returns nothing for a value that is not a thumbprint' {
+        ConvertTo-WinDSCThumbprint -Thumbprint 'ABC' | Should -BeNullOrEmpty
+    }
+
+    It 'splits <info>' -TestCases @(
+        @{ info = '*:443:shop.local'; ip = '*'; port = '443'; hostName = 'shop.local' }
+        @{ info = '10.0.0.1:80:'; ip = '10.0.0.1'; port = '80'; hostName = '' }
+        @{ info = '[fe80::1]:8080:x'; ip = '[fe80::1]'; port = '8080'; hostName = 'x' }
+    ) {
+        $parts = ConvertFrom-WinDSCBindingInformation -BindingInformation $info
+        $parts.IPAddress | Should -Be $ip
+        $parts.Port | Should -Be $port
+        $parts.HostHeader | Should -Be $hostName
+    }
+
+    It 'returns nothing for net.tcp binding information' {
+        ConvertFrom-WinDSCBindingInformation -BindingInformation '808:*' | Should -BeNullOrEmpty
+    }
+
+    It 'gives the same key for *, empty and 0.0.0.0, and ignores case and IPv6 brackets' {
+        $a = Get-WinDSCBindingKey -Protocol 'HTTP' -IPAddress '*' -Port 80 -HostHeader 'Shop.Local'
+        Get-WinDSCBindingKey -Protocol 'http' -IPAddress '' -Port '80' -HostHeader 'shop.local' | Should -Be $a
+        Get-WinDSCBindingKey -Protocol 'http' -IPAddress '0.0.0.0' -Port 80 -HostHeader 'shop.local' | Should -Be $a
+        Get-WinDSCBindingKey -Protocol 'http' -IPAddress '[FE80::1]' -Port 80 -HostHeader '' |
+            Should -Be (Get-WinDSCBindingKey -Protocol 'http' -IPAddress 'fe80::1' -Port 80 -HostHeader '')
+        Get-WinDSCBindingKey -Protocol 'http' -IPAddress '10.0.0.1' -Port 80 -HostHeader 'shop.local' | Should -Not -Be $a
+    }
+}

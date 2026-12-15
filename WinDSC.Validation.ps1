@@ -281,6 +281,87 @@ function Add-WinDSCDuplicateIssue {
     }
 }
 
+# A binding's identity for duplicate checks: protocol, IP address, port and host name.
+function Get-WinDSCBindingIdentity {
+    param ([object]$Binding)
+    Get-WinDSCBindingKey -Protocol $Binding.Protocol -IPAddress $Binding.IPAddress -Port $Binding.Port -HostHeader $Binding.HostHeader
+}
+
+function Format-WinDSCBindingDisplay {
+    param ([object]$Binding)
+    $display = "{0} {1}:{2}" -f $Binding.Protocol, $Binding.HostHeader, $Binding.Port
+    if ($Binding.IPAddress -and $Binding.IPAddress -notin @('*', '0.0.0.0')) { $display += " on $($Binding.IPAddress)" }
+    $display
+}
+
+# Rules for one binding: IP address, and the https-only settings.
+function Test-WinDSCBindingRule {
+    [CmdletBinding()]
+    param (
+        [object]$Binding,
+        [string]$Path,
+        [System.Collections.Generic.List[object]]$Issues
+    )
+
+    if ((Test-WinDSCHasValue $Binding.IPAddress) -and $Binding.IPAddress -ne '*') {
+        $address = $null
+        if (-not [System.Net.IPAddress]::TryParse($Binding.IPAddress.Trim('[', ']'), [ref]$address)) {
+            $Issues.Add((New-WinDSCIssue -Severity Error -Path "$Path.IPAddress" -Message "'$($Binding.IPAddress)' is not * or a valid IPv4 or IPv6 address"))
+        }
+    }
+
+    $isHttps = "$($Binding.Protocol)" -eq 'https' -or "$($Binding.Protocol)" -match $WinDSCTokenPattern
+    $httpsOnly = @('SslFlags', 'CertificateThumbprint', 'CertificateSubject', 'CertificateStore')
+    if (-not $isHttps) {
+        foreach ($name in $httpsOnly) {
+            if ($null -ne $Binding.$name) {
+                $Issues.Add((New-WinDSCIssue -Severity Error -Path "$Path.$name" -Message "only applies to https bindings, but the protocol is '$($Binding.Protocol)'"))
+            }
+        }
+        return
+    }
+
+    if ($null -ne $Binding.CertificateThumbprint -and $null -ne $Binding.CertificateSubject) {
+        $Issues.Add((New-WinDSCIssue -Severity Error -Path $Path -Message "has both CertificateThumbprint and CertificateSubject; use one"))
+    } elseif ($null -eq $Binding.CertificateThumbprint -and $null -eq $Binding.CertificateSubject) {
+        $Issues.Add((New-WinDSCIssue -Severity Warning -Path $Path -Message "https binding without CertificateThumbprint or CertificateSubject; its certificate must be bound outside WinDSC"))
+    }
+
+    if ((Test-WinDSCHasValue $Binding.CertificateThumbprint) -and -not (ConvertTo-WinDSCThumbprint -Thumbprint $Binding.CertificateThumbprint)) {
+        $Issues.Add((New-WinDSCIssue -Severity Error -Path "$Path.CertificateThumbprint" -Message "'$($Binding.CertificateThumbprint)' is not a certificate thumbprint (40 hexadecimal digits)"))
+    }
+
+    if ((Get-WinDSCJsonType $Binding.SslFlags) -eq 'integer' -and ($Binding.SslFlags -band 1) -and -not $Binding.HostHeader) {
+        $Issues.Add((New-WinDSCIssue -Severity Error -Path "$Path.SslFlags" -Message "SNI (SslFlags 1) needs a HostHeader"))
+    }
+}
+
+# Rules for a list of virtual directories: absolute paths and duplicate names.
+function Test-WinDSCVirtualDirectoryRule {
+    [CmdletBinding()]
+    param (
+        [object]$Directories,
+        [string]$Path,
+        [System.Collections.Generic.List[object]]$Issues
+    )
+
+    $keys = @()
+    $i = 0
+    foreach ($directory in @($Directories)) {
+        $directoryPath = "$Path[$i]"
+        $i++
+        if ((Get-WinDSCJsonType $directory) -ne 'object') { continue }
+        if (Test-WinDSCHasValue $directory.Name) {
+            $keys += [pscustomobject]@{ Key = $directory.Name.Trim('/').ToLowerInvariant(); Display = $directory.Name; Path = "$directoryPath.Name" }
+        }
+        $folder = $directory.PhysicalPath
+        if (-not (Test-WinDSCIsAbsent $directory) -and (Test-WinDSCHasValue $folder) -and $folder -notmatch '^[A-Za-z]:\\' -and $folder -notmatch '^\\\\[^\\]+\\[^\\]+') {
+            $Issues.Add((New-WinDSCIssue -Severity Error -Path "$directoryPath.PhysicalPath" -Message "'$folder' must be an absolute path, e.g. D:\Sites\Shop\images"))
+        }
+    }
+    Add-WinDSCDuplicateIssue -Entries $keys -What 'Virtual directory' -Issues $Issues
+}
+
 function Test-WinDSCBlockRule {
     [CmdletBinding()]
     param (
@@ -394,23 +475,48 @@ function Test-WinDSCBlockRule {
         $bindingKeys = @()
         $j = 0
         foreach ($binding in @($site.Bindings)) {
-            if ((Get-WinDSCJsonType $binding) -eq 'object' -and $binding.Protocol -and $binding.Port) {
-                $display = "{0} {1}:{2}" -f $binding.Protocol, $binding.HostHeader, $binding.Port
-                $bindingKeys += [pscustomobject]@{ Key = $display.ToLowerInvariant(); Display = $display; Path = "$sitePath.Bindings[$j]" }
-            }
+            $bindingPath = "$sitePath.Bindings[$j]"
             $j++
+            if ((Get-WinDSCJsonType $binding) -ne 'object') { continue }
+            if ($binding.Protocol -and $binding.Port) {
+                $bindingKeys += [pscustomobject]@{ Key = (Get-WinDSCBindingIdentity $binding); Display = (Format-WinDSCBindingDisplay $binding); Path = $bindingPath }
+            }
+            if (-not (Test-WinDSCIsAbsent $site)) {
+                Test-WinDSCBindingRule -Binding $binding -Path $bindingPath -Issues $Issues
+            }
         }
         Add-WinDSCDuplicateIssue -Entries $bindingKeys -What 'Binding' -Issues $Issues
+
+        if ($site.RemoveUnlistedBindings -eq $true -and @($site.Bindings | Where-Object { $null -ne $_ }).Count -eq 0) {
+            $Issues.Add((New-WinDSCIssue -Severity Error -Path "$sitePath.RemoveUnlistedBindings" -Message "is true but the site has no Bindings; list at least one binding"))
+        }
+        Test-WinDSCVirtualDirectoryRule -Directories $site.VirtualDirectories -Path "$sitePath.VirtualDirectories" -Issues $Issues
 
         $appKeys = @()
         $j = 0
         foreach ($app in @($site.WebApps)) {
-            if ((Get-WinDSCJsonType $app) -eq 'object' -and (Test-WinDSCHasValue $app.Name)) {
-                $appKeys += [pscustomobject]@{ Key = $app.Name.Trim('/').ToLowerInvariant(); Display = $app.Name; Path = "$sitePath.WebApps[$j].Name" }
+            if ((Get-WinDSCJsonType $app) -eq 'object') {
+                if (Test-WinDSCHasValue $app.Name) {
+                    $appKeys += [pscustomobject]@{ Key = $app.Name.Trim('/').ToLowerInvariant(); Display = $app.Name; Path = "$sitePath.WebApps[$j].Name" }
+                }
+                Test-WinDSCVirtualDirectoryRule -Directories $app.VirtualDirectories -Path "$sitePath.WebApps[$j].VirtualDirectories" -Issues $Issues
             }
             $j++
         }
         Add-WinDSCDuplicateIssue -Entries $appKeys -What 'Application' -Issues $Issues
+
+        # A virtual directory of the site root at the path of an application.
+        $j = 0
+        foreach ($directory in @($site.VirtualDirectories)) {
+            if ((Get-WinDSCJsonType $directory) -eq 'object' -and (Test-WinDSCHasValue $directory.Name)) {
+                $directoryKey = $directory.Name.Trim('/').ToLowerInvariant()
+                $clash = $appKeys | Where-Object { $_.Key -eq $directoryKey } | Select-Object -First 1
+                if ($clash) {
+                    $Issues.Add((New-WinDSCIssue -Severity Error -Path "$sitePath.VirtualDirectories[$j].Name" -Message "'$($directory.Name)' is also an application ($($clash.Path)); a path is either an application or a virtual directory"))
+                }
+            }
+            $j++
+        }
     }
     Add-WinDSCDuplicateIssue -Entries $siteKeys -What 'Website' -Issues $Issues
 
@@ -527,8 +633,8 @@ function Test-WinDSCMachineRule {
             $j = 0
             foreach ($binding in @($site.Bindings)) {
                 if ((Get-WinDSCJsonType $binding) -eq 'object' -and $binding.Protocol -and $binding.Port -and (Test-WinDSCHasValue $site.SiteName)) {
-                    $display = "{0} {1}:{2}" -f $binding.Protocol, $binding.HostHeader, $binding.Port
-                    $key = $display.ToLowerInvariant()
+                    $display = Format-WinDSCBindingDisplay $binding
+                    $key = Get-WinDSCBindingIdentity $binding
                     $owner = $bindingOwners[$key]
                     if ($owner -and $owner.Site -ne $site.SiteName) {
                         $Issues.Add((New-WinDSCIssue -Severity Error -Path "$sitePath.Bindings[$j]" -Message "binding '$display' is also used by website '$($owner.Site)' ($($owner.Path))"))

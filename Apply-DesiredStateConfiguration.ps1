@@ -251,15 +251,7 @@ foreach ($configBlock in $configData) {
             Invoke-WinDSCStep -ScriptName 'Ensure-Website.ps1' -Parameters @{ Config = @{ IISServerAdvancedSettings = $configBlock.IISServerAdvancedSettings } } -Resource 'IISServer' -Name 'MACHINE/WEBROOT'
         }
 
-        # 1. Apply Directories
-        if ($configBlock.Directories) {
-            Write-Host "Processing Directories..." -ForegroundColor Cyan
-            foreach ($dir in $configBlock.Directories) {
-                Invoke-WinDSCStep -ScriptName 'Ensure-Directory.ps1' -Parameters @{ Config = $dir } -Resource 'Directory' -Name $dir.Path
-            }
-        }
-
-        # 2. Apply AppPools
+        # 1. Apply AppPools (first: certificate keys and folder permissions can name IIS AppPool\<pool>)
         if ($configBlock.IISAppPools) {
             Write-Host "Processing AppPools..." -ForegroundColor Cyan
             foreach ($pool in $configBlock.IISAppPools) {
@@ -267,7 +259,21 @@ foreach ($configBlock in $configData) {
             }
         }
 
-        # 3. Apply WebSites
+        # 2. Apply Certificates (before the sites, so https bindings can use them)
+        if ($configBlock.Certificates) {
+            Write-Host "Processing Certificates..." -ForegroundColor Cyan
+            Invoke-WinDSCStep -ScriptName 'Ensure-Certs.ps1' -Parameters @{ Config = @($configBlock.Certificates) } -Resource 'Certificate' -Name '(all)'
+        }
+
+        # 3. Apply Directories
+        if ($configBlock.Directories) {
+            Write-Host "Processing Directories..." -ForegroundColor Cyan
+            foreach ($dir in $configBlock.Directories) {
+                Invoke-WinDSCStep -ScriptName 'Ensure-Directory.ps1' -Parameters @{ Config = $dir } -Resource 'Directory' -Name $dir.Path
+            }
+        }
+
+        # 4. Apply WebSites
         if ($configBlock.IISWebSites) {
             Write-Host "Processing WebSites..." -ForegroundColor Cyan
             foreach ($site in $configBlock.IISWebSites) {
@@ -275,22 +281,16 @@ foreach ($configBlock in $configData) {
             }
         }
 
-        # 4. Apply Hosts file entries
+        # 5. Apply Hosts file entries
         if ($configBlock.Hosts) {
             Write-Host "Processing Hosts file entries..." -ForegroundColor Cyan
             Invoke-WinDSCStep -ScriptName 'Ensure-Hosts.ps1' -Parameters @{ Config = $configBlock } -Resource 'HostsFile' -Name '(all)'
         }
 
-        # 5. Apply Event Logs
+        # 6. Apply Event Logs
         if ($configBlock.EventLogs) {
             Write-Host "Processing Event Logs..." -ForegroundColor Cyan
             Invoke-WinDSCStep -ScriptName 'Ensure-EventLog.ps1' -Parameters @{ Config = $configBlock.EventLogs } -Resource 'EventLogSource' -Name '(all)'
-        }
-
-        # 6. Apply Certificates
-        if ($configBlock.Certificates) {
-            Write-Host "Processing Certificates..." -ForegroundColor Cyan
-            Invoke-WinDSCStep -ScriptName 'Ensure-Certs.ps1' -Parameters @{ Config = @($configBlock.Certificates) } -Resource 'Certificate' -Name '(all)'
         }
     }
 }

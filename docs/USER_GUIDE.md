@@ -74,7 +74,7 @@ Despite the name, WinDSC does **not** use the PowerShell Desired State Configura
 | `Ensure-Server-Features.ps1` | Installs or removes Windows roles and features (`Install-WindowsFeature` / `Uninstall-WindowsFeature`). |
 | `Ensure-Directory.ps1` | Creates or removes folders and sets attributes, NTFS ACLs and SMB shares and their permissions. |
 | `Ensure-AppPool.ps1` | Creates or removes IIS application pools and sets their runtime, pipeline mode, identity and advanced properties. |
-| `Ensure-Website.ps1` | Creates or removes IIS sites and web applications and sets bindings, failed request tracing, advanced settings and machine keys. Also applies server-wide `IISServerAdvancedSettings`. |
+| `Ensure-Website.ps1` | Creates or removes IIS sites, web applications and virtual directories, and sets bindings (with the certificate of an `https` binding), failed request tracing, advanced settings and machine keys. Also applies server-wide `IISServerAdvancedSettings`. |
 | `Ensure-Hosts.ps1` | Adds, updates or removes entries in `%windir%\System32\drivers\etc\hosts`. |
 | `Ensure-EventLog.ps1` | Creates or removes Event Log sources. |
 | `Ensure-Certs.ps1` | Imports PFX certificates and grants private-key access, or removes certificates by thumbprint. |
@@ -130,12 +130,12 @@ Apply-DesiredStateConfiguration.ps1
       0.   TimeZone                    (inline)
       0.5  EnabledFeatures / DisabledFeatures   → Ensure-Server-Features.ps1
       0.75 IISServerAdvancedSettings   → Ensure-Website.ps1 (global mode)
-      1.   Directories                 → Ensure-Directory.ps1   (once per directory)
-      2.   IISAppPools                 → Ensure-AppPool.ps1     (once per pool)
-      3.   IISWebSites                 → Ensure-Website.ps1     (once per site)
-      4.   Hosts                       → Ensure-Hosts.ps1
-      5.   EventLogs                   → Ensure-EventLog.ps1
-      6.   Certificates                → Ensure-Certs.ps1
+      1.   IISAppPools                 → Ensure-AppPool.ps1     (once per pool)
+      2.   Certificates                → Ensure-Certs.ps1
+      3.   Directories                 → Ensure-Directory.ps1   (once per directory)
+      4.   IISWebSites                 → Ensure-Website.ps1     (once per site)
+      5.   Hosts                       → Ensure-Hosts.ps1
+      6.   EventLogs                   → Ensure-EventLog.ps1
 ```
 
 Notes:
@@ -144,7 +144,7 @@ Notes:
 - **Multiple matches:** every block that lists the machine is applied, in file order. You can use this deliberately, for example a "common baseline" block followed by a "role-specific" block. The same resource defined in two blocks is applied twice, and the last one wins.
 - **No match:** the script prints a warning and exits successfully (exit code 0) without changing anything.
 - **Script location:** the helper scripts, `WinDSC.Common.ps1` and the `Certificates\` folder are found next to `Apply-DesiredStateConfiguration.ps1`, whatever the working directory is.
-- **Certificates are processed last.** An HTTPS binding created in step 3 cannot reference a certificate imported in step 6 during the same run. WinDSC does not bind certificates to sites at all (see [section 13](#13-known-limitations)).
+- **Order.** App pools come first, so folder permissions and private-key permissions for `IIS AppPool\<pool>` work on a first build. Certificates come before sites, so an `https` binding can use a certificate imported in the same run. See [Appendix B](#appendix-b-resource-ordering-and-dependency-rules). The order is per block: a certificate imported by a later block is not there yet when an earlier block's sites run.
 
 ### 4.2 Idempotency, results and exit code
 
@@ -217,14 +217,16 @@ Each issue gives its place in the file: `[0]` is the first block, `.IISWebSites[
 |---|---|
 | Structure, against `MachineConfiguration.schema.json`: property types, required properties (including those required only for `Present`, such as a site's `ContentPath`, or only for `Absent`, such as a certificate's `Thumbprint`), allowed values, port numbers | Error |
 | A property the schema does not know: it is ignored, and usually misspelt (`ContentPth`, `AppPol`) | Warning |
-| NTFS `Access`, `Inheritance` and `Propagation` values; hosts IP addresses; folder paths that are not absolute | Error |
+| NTFS `Access`, `Inheritance` and `Propagation` values; hosts and binding IP addresses; folder and virtual directory paths that are not absolute | Error |
+| `https` binding settings (`SslFlags`, `Certificate…`) on another protocol; both `CertificateThumbprint` and `CertificateSubject`; a thumbprint that is not 40 hexadecimal digits; SNI without `HostHeader`; `RemoveUnlistedBindings` with no bindings; a virtual directory at an application's path | Error |
+| An `https` binding without `CertificateThumbprint` or `CertificateSubject` (its certificate must be bound some other way) | Warning |
 | `Ensure: Absent` on a folder that must never be deleted: a drive or share root, anything in the Windows folder, Program Files, ProgramData, the Users folder, a user profile, the WinDSC scripts folder, or a folder containing one of these | Error |
 | A server-wide setting without `/`; an app pool configuration path outside `system.applicationHost/applicationPools/add` | Error |
-| The same pool, site, folder, hosts entry, binding, application or certificate twice in one block | Error |
+| The same pool, site, folder, hosts entry, binding, application, virtual directory or certificate twice in one block | Error |
 | The same resource in two blocks for the same machine (allowed: the later block wins) | Warning |
 | A site or application using a pool that the configuration removes | Error |
 | A site or application using a pool that is not in `IISAppPools` (other than `DefaultAppPool`): it must already exist | Warning |
-| The same binding (protocol, host and port) on two sites of one machine | Error |
+| The same binding (protocol, IP address, port and host) on two sites of one machine | Error |
 | An app pool account without `PasswordKey` | Warning |
 
 Allowed values are matched without regard to case, as the scripts do (`"absent"` is accepted). Keys starting with `_` are ignored everywhere, so they can hold comments: `"_comment": "front-end servers"`.
@@ -434,13 +436,41 @@ Example:
 | `Ensure` | string | `Absent` removes the site. |
 | `ContentPath` | string | Physical path. **Required** for `Present`. Created if missing. |
 | `AppPool` | string | Application pool. It should be defined in `IISAppPools` or already exist. |
-| `Bindings` | array | `Protocol` (`http`/`https`), `Port` (int), `HostHeader` (string, optional). All bindings use IP `*`. |
+| `Bindings` | array | See **Bindings** below. |
+| `RemoveUnlistedBindings` | bool | `true` removes bindings of the site that are not in `Bindings`. Default `false`: they are left in place. |
 | `FailedRequestTracing` | object | `Enabled` (bool), `LogDirectory` (string), `MaxTraceFiles` (int). |
 | `AdvancedSettings` | object or array of objects | See below. |
 | `MachineKeys` | array | `{ "Section": "system.web/machineKey", "Property": "validationKey", "Value": "…" }`. You can usually use `AdvancedSettings` paths instead. |
+| `VirtualDirectories` | array | Virtual directories of the site root (see below). |
 | `WebApps` | array | Nested applications (see below). |
 
-**Bindings:** missing bindings are **added**. Bindings that are not in the configuration are **not removed**. When a new site is created, it gets the first binding's protocol, port and host header. The remaining bindings are then added. Certificates are **not** attached to `https` bindings (see [section 13](#13-known-limitations)).
+**Bindings**
+
+| Property | Type | Description |
+|---|---|---|
+| `Protocol` | string | `http` or `https`. Others, such as `net.tcp`, are passed to IIS as they are. **Required.** |
+| `Port` | int | 1–65535. **Required.** |
+| `HostHeader` | string | Host name. Empty or omitted: all host names. |
+| `IPAddress` | string | `*` (default) for all addresses, or an address of the server. Write IPv6 addresses in brackets: `[fe80::1]`. |
+| `SslFlags` | int | `https` only. `0` none, `1` SNI (needs `HostHeader`), `2` central certificate store, `3` both. Omitted: left as it is (a new binding gets `0`). |
+| `CertificateThumbprint` | string | `https` only. The certificate to bind, from `Cert:\LocalMachine\<CertificateStore>`. Spaces, and the invisible character copied from the certificate dialog, are ignored. |
+| `CertificateSubject` | string | `https` only, instead of a thumbprint: e.g. `shop.contoso.com` (matches `CN=shop.contoso.com`) or the full subject. The **valid** certificate **with a private key** that expires last is used, so a renewed certificate is bound on the next run without changing the configuration. |
+| `CertificateStore` | string | `https` only. `My` (default; where `Certificates` imports PFX files) or `WebHosting`. |
+
+A binding is identified by protocol, IP address, port and host name. Missing bindings are **added**. Existing ones get the configured `SslFlags` and certificate if they differ. When a new site is created, it gets the first binding's protocol, IP address, port, host header and `SslFlags`. The remaining bindings are then added.
+
+Bindings that are not in the configuration are **left in place**, and listed with `-Verbose`, unless `RemoveUnlistedBindings` is `true`. Then they are removed. The certificate registered in HTTP.sys for a removed `https` binding is left, because another binding on the same IP and port may use it. An empty `Bindings` list never removes anything.
+
+```json
+"Bindings": [
+    { "Protocol": "http",  "Port": 80,  "HostHeader": "shop.contoso.com" },
+    { "Protocol": "https", "Port": 443, "HostHeader": "shop.contoso.com",
+      "SslFlags": 1, "CertificateSubject": "shop.contoso.com" }
+],
+"RemoveUnlistedBindings": true
+```
+
+If the certificate is not in the store, the site is reported as `Failed` (under `-WhatIf`, as a change, because `Certificates` may import it in a real run). Import it with [`Certificates`](#612-certificates--array-of-object) in the same block, or by any other means.
 
 **Site `AdvancedSettings` key rules**
 
@@ -481,8 +511,19 @@ Common recipes:
 | `AppPool` | string | Application pool. |
 | `AdvancedSettings` | object or array | Same rules as for sites. Configuration paths apply at `<SiteName>/<Name>`, and other keys at `IIS:\Sites\<SiteName>\<Name>`. |
 | `MachineKeys` | array | Same as for sites. |
+| `VirtualDirectories` | array | Virtual directories of the application (see below). |
 
 `Bindings` on a web app are ignored, because applications inherit their site's bindings.
+
+**`VirtualDirectories[]`** (on a site or a web app)
+
+| Property | Type | Description |
+|---|---|---|
+| `Name` | string | Path under the site or application, e.g. `images` → `/images` (or `/api/images` on the `api` application). **Required.** |
+| `Ensure` | string | `Absent` removes the virtual directory. Its folder is kept. |
+| `PhysicalPath` | string | Absolute folder path. **Required** for `Present`. Created if missing. |
+
+A virtual directory is created if missing and its `PhysicalPath` corrected if it differs. A path that is an application cannot also be a virtual directory.
 
 ### 6.10 `Hosts` — *array of object*
 
@@ -808,6 +849,8 @@ The scripts write to the console. Use `-Verbose` for per-resource detail, and `S
 | `IdentityName '…' needs a PasswordKey` | The pool names an account but no password source. Add `PasswordKey`. |
 | `no password found for '…'` (app pool) | The environment variable or secret named by the pool's `PasswordKey` does not exist in the process (see [9.4](#94-secret-variables-and-environment-mapping)). |
 | `Certificate file not found` | The PFX is not in the `Certificates` folder next to the scripts. The certificate is reported as `Failed` and the run continues. |
+| `No certificate with thumbprint … in Cert:\LocalMachine\My for binding …` | The certificate is not in the store. Import it with `Certificates` in the same block (they run before sites), or check the thumbprint. With `CertificateSubject`, the certificate must also be valid now and have a private key. |
+| `… has no private key` (binding) | The certificate was imported without its key, e.g. from a `.cer` file. Import the PFX. |
 | `No password found for <file>.pfx` | The environment variable or secret named by the certificate's `PasswordKey` does not exist in the process (see [9.4](#94-secret-variables-and-environment-mapping)). |
 | App pool fails to start with a logon failure | Wrong password, or the pipeline variable named by `PasswordKey` is not defined (the pool then gets the text `$(Name)`). |
 | Feature installed but not working | A reboot is pending. Check `Get-WindowsFeature` and restart. |
@@ -824,13 +867,13 @@ The repository includes automated tests for the **scripts**, not for your config
 |---|---|
 | `WinDSC.Validation.Tests.ps1` | The schema and the validation rules: types, required and allowed values, unknown properties, protected folders, duplicates, bindings and pool references. The sample configuration has no issues. |
 | `ScriptAnalyzer.Tests.ps1` | Every script parses. The product scripts pass PSScriptAnalyzer with `PSScriptAnalyzerSettings.psd1`. The sample JSON is valid. |
-| `Apply-DesiredStateConfiguration.Tests.ps1` | The orchestrator end to end, on folders under the test folder: exit codes, summary, `-WhatIf`, `-ResultPath`, running from another folder, tokens resolved in memory and missing tokens, validation errors and warnings, `-SkipValidation`. |
+| `Apply-DesiredStateConfiguration.Tests.ps1` | The orchestrator end to end, on folders under the test folder: exit codes, summary, `-WhatIf`, `-ResultPath`, running from another folder, tokens resolved in memory and missing tokens, validation errors and warnings, `-SkipValidation`. The order of the resources. |
 | `WinDSC.Common.Tests.ps1` | Secret lookup (environment, SecretManagement), in-memory token resolution, hiding of password and key values. |
 | `Convert-Tokens.Tests.ps1` | Token replacement, `-Values` priority, `-FailOnMissing`, JSON escaping, UTF-8 without BOM. |
 | `Ensure-Hosts.Tests.ps1` | Add, update, remove, idempotency and `-WhatIf`, run against a copy of a hosts file. |
 | `Ensure-Directory.Tests.ps1` | Folder create and remove (a drive root is refused), attributes, NTFS grant and revoke, results and `-WhatIf` (shares not covered). |
 | `Ensure-Certs.Tests.ps1` | Input validation, private-key file lookup, and a `-WhatIf` run on a throwaway PFX (nothing is imported). |
-| `Ensure-AppPool.Tests.ps1`, `Ensure-Website.Tests.ps1` | App pool and site logic, results and `-WhatIf`, with IIS cmdlets mocked. |
+| `Ensure-AppPool.Tests.ps1`, `Ensure-Website.Tests.ps1` | App pool and site logic, results and `-WhatIf`, with IIS cmdlets mocked: bindings by IP address, `SslFlags`, certificates by thumbprint or subject, `RemoveUnlistedBindings`, virtual directories. |
 
 Run them with Windows PowerShell 5.1:
 
@@ -855,11 +898,9 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 
 **Functional**
 
-- HTTPS certificate binding is not supported: `https` bindings are created without a certificate.
-- Bindings and NTFS rights not in the configuration are never removed. Resources are not fully declarative.
+- NTFS rights not in the configuration are never removed. Bindings are removed only with `RemoveUnlistedBindings`.
 - No reboot handling: a feature that needs a restart is reported with a warning only.
 - `-WhatIf` cannot show the individual settings of a resource that does not exist yet.
-- Certificates are processed after websites.
 
 ---
 
@@ -971,8 +1012,8 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 | Resource | Depends on | Satisfied because |
 |---|---|---|
 | IIS settings, pools, sites | `Web-Server`, `Web-Scripting-Tools` features | Features run first (0.5), and each IIS script imports `WebAdministration` again when it starts, so one run is normally enough. If a freshly installed IIS still needs a reboot, run again after restarting. |
-| Websites | App pools | Pools (2) run before sites (3). |
-| Websites | Content folders and ACLs | Directories (1) run before sites. Sites also create missing content folders themselves. |
-| App pool identity ACLs (`IIS AppPool\<name>`) | App pool exists | **Not satisfied:** directories run before pools. Run twice on first build, or grant `IIS_IUSRS` instead. |
+| Websites | App pools | Pools (1) run before sites (4). |
+| Websites | Content folders and ACLs | Directories (3) run before sites. Sites also create missing content folders and virtual directory folders themselves. |
+| App pool identity ACLs (`IIS AppPool\<name>`) on folders and private keys | App pool exists | Pools (1) run before certificates (2) and directories (3). |
 | Private-key ACLs | Certificate imported | Same step. |
-| HTTPS binding certificate | Certificate imported | **Not supported:** certificates run last and bindings are never given a certificate. |
+| HTTPS binding certificate | Certificate imported | Certificates (2) run before sites (4). This holds within a block: put the certificate in the same block as the site, or in an earlier one. |

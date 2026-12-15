@@ -175,6 +175,78 @@ Describe 'Test-WinDSCConfiguration' {
         }
     }
 
+    Context 'bindings and virtual directories (review I5)' {
+
+        BeforeAll {
+            # A block with one site for WEB01, with the given bindings (JSON array text).
+            function Get-BindingIssue {
+                param ([string]$Bindings, [string]$Extra = '')
+                Get-BlockIssue ('"IISWebSites": [ { "SiteName": "S", "ContentPath": "C:\\s", "Bindings": ' + $Bindings + $Extra + ' } ]')
+            }
+        }
+
+        It 'accepts an https binding with a certificate thumbprint copied with spaces' {
+            Get-BindingIssue '[ { "Protocol": "https", "Port": 443, "HostHeader": "shop.example.com", "SslFlags": 1, "CertificateThumbprint": "a9 09 50 2d d8 2a e4 14 33 e6 f8 38 86 b0 0d 42 77 a3 2a 7b" } ]' |
+                Should -BeNullOrEmpty
+        }
+
+        It 'reports a thumbprint that is not 40 hexadecimal digits' {
+            Get-ErrorText (Get-BindingIssue '[ { "Protocol": "https", "Port": 443, "CertificateThumbprint": "ABC123" } ]') |
+                Should -Match "CertificateThumbprint: 'ABC123' is not a certificate thumbprint"
+        }
+
+        It 'reports both a thumbprint and a subject' {
+            Get-ErrorText (Get-BindingIssue '[ { "Protocol": "https", "Port": 443, "CertificateSubject": "x", "CertificateThumbprint": "A909502DD82AE41433E6F83886B00D4277A32A7B" } ]') |
+                Should -Match 'has both CertificateThumbprint and CertificateSubject'
+        }
+
+        It 'warns about an https binding without a certificate' {
+            $issues = Get-BindingIssue '[ { "Protocol": "https", "Port": 443 } ]'
+            Get-ErrorText $issues | Should -BeNullOrEmpty
+            Get-WarningText $issues | Should -Match 'without CertificateThumbprint or CertificateSubject'
+        }
+
+        It 'reports https settings on an http binding' {
+            $errors = Get-ErrorText (Get-BindingIssue '[ { "Protocol": "http", "Port": 80, "SslFlags": 1, "CertificateSubject": "x" } ]')
+            $errors | Should -Match 'Bindings\[0\].SslFlags: only applies to https bindings'
+            $errors | Should -Match 'Bindings\[0\].CertificateSubject: only applies to https bindings'
+        }
+
+        It 'requires a host name for SNI' {
+            Get-ErrorText (Get-BindingIssue '[ { "Protocol": "https", "Port": 443, "SslFlags": 1, "CertificateSubject": "x" } ]') |
+                Should -Match 'SNI \(SslFlags 1\) needs a HostHeader'
+        }
+
+        It 'checks the IP address of a binding' {
+            $errors = Get-ErrorText (Get-BindingIssue '[ { "Protocol": "http", "Port": 80, "IPAddress": "10.0.0.300" }, { "Protocol": "http", "Port": 81, "IPAddress": "[::1]" }, { "Protocol": "http", "Port": 82, "IPAddress": "*" } ]')
+            $errors | Should -Match "Bindings\[0\].IPAddress: '10.0.0.300' is not"
+            $errors | Should -Not -Match 'Bindings\[1\]'
+            $errors | Should -Not -Match 'Bindings\[2\]'
+        }
+
+        It 'treats bindings on different IP addresses as different, and * as 0.0.0.0' {
+            Get-BindingIssue '[ { "Protocol": "http", "Port": 80, "IPAddress": "10.0.0.1" }, { "Protocol": "http", "Port": 80 } ]' | Should -BeNullOrEmpty
+            Get-ErrorText (Get-BindingIssue '[ { "Protocol": "http", "Port": 80, "IPAddress": "0.0.0.0" }, { "Protocol": "http", "Port": 80 } ]') |
+                Should -Match 'is already defined'
+        }
+
+        It 'requires bindings when RemoveUnlistedBindings is set' {
+            Get-ErrorText (Get-BindingIssue '[]' ', "RemoveUnlistedBindings": true') | Should -Match 'RemoveUnlistedBindings: is true but the site has no Bindings'
+            Get-BindingIssue '[ { "Protocol": "http", "Port": 80 } ]' ', "RemoveUnlistedBindings": true' | Should -BeNullOrEmpty
+        }
+
+        It 'checks virtual directories of sites and applications' {
+            $extra = ', "VirtualDirectories": [ { "Name": "img", "PhysicalPath": "images" }, { "Name": "IMG", "PhysicalPath": "C:\\i" }, { "Name": "api", "PhysicalPath": "C:\\x" }, { "Name": "old", "Ensure": "Absent" } ],' +
+                ' "WebApps": [ { "Name": "api", "ContentPath": "C:\\a", "VirtualDirectories": [ { "Name": "docs" } ] } ]'
+            $errors = Get-ErrorText (Get-BindingIssue '[]' $extra)
+            $errors | Should -Match "VirtualDirectories\[0\].PhysicalPath: 'images' must be an absolute path"
+            $errors | Should -Match "Virtual directory 'IMG' is already defined"
+            $errors | Should -Match "VirtualDirectories\[2\].Name: 'api' is also an application"
+            $errors | Should -Match "WebApps\[0\].VirtualDirectories\[0\]: is missing the required property 'PhysicalPath'"
+            $errors | Should -Not -Match 'VirtualDirectories\[3\]'
+        }
+    }
+
     Context 'rules across the blocks for one machine' {
 
         It 'warns when a resource is defined in two blocks for the same machine' {
@@ -215,6 +287,13 @@ Describe 'Test-WinDSCConfiguration' {
                 { "TargetMachineNames": ["WEB01"], "IISWebSites": [ { "SiteName": "A", "ContentPath": "C:\\a", "Bindings": [ { "Protocol": "http", "Port": 80, "HostHeader": "x" } ] } ] },
                 { "TargetMachineNames": ["WEB01"], "IISWebSites": [ { "SiteName": "B", "ContentPath": "C:\\b", "Bindings": [ { "Protocol": "http", "Port": 80, "HostHeader": "X" } ] } ] } ]'
             Get-ErrorText $issues | Should -Match "binding 'http X:80' is also used by website 'A'"
+        }
+
+        It 'allows the same port and host name on two sites with different IP addresses' {
+            Get-Issue -Json '[
+                { "TargetMachineNames": ["WEB01"], "IISWebSites": [ { "SiteName": "A", "ContentPath": "C:\\a", "Bindings": [ { "Protocol": "http", "Port": 80, "HostHeader": "x", "IPAddress": "10.0.0.1" } ] } ] },
+                { "TargetMachineNames": ["WEB01"], "IISWebSites": [ { "SiteName": "B", "ContentPath": "C:\\b", "Bindings": [ { "Protocol": "http", "Port": 80, "HostHeader": "x", "IPAddress": "10.0.0.2" } ] } ] } ]' |
+                Should -BeNullOrEmpty
         }
 
         It 'with -MachineName checks only that machine''s blocks' {

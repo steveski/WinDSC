@@ -148,6 +148,10 @@ Manages Server Websites, their physical boundaries, traffic bindings, trace-logg
   - `"Protocol"` (String) - Options: `"http"`, `"https"`, `"ftp"`.
   - `"Port"` (Integer) - Traffic port limitation length.
   - `"HostHeader"` (String) - DNS Binding request requirement.
+  - `"IPAddress"` (String) - `*` (default) or an address of the server.
+  - `"SslFlags"`, `"CertificateThumbprint"` or `"CertificateSubject"`, `"CertificateStore"` - https only: SNI and the certificate to bind. See `docs/USER_GUIDE.md` section 6.9.
+- `"RemoveUnlistedBindings"` (Bool) - Remove bindings that are not listed. Default false.
+- `"VirtualDirectories"` (Array of Objects) - `"Name"`, `"PhysicalPath"`, `"Ensure"`; also allowed on WebApps.
 - `"AdvancedSettings"` (Object/Dictionary) - Dynamic Website property integration.
   - Implicit schema redirection automatically maps certain website constants down:
     - `"PhysicalPathCredential"` -> Resolves to `"virtualDirectoryDefaults.physicalPathCredential"`
