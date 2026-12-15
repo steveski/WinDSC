@@ -1,0 +1,125 @@
+# Runs the orchestrator end to end in a separate PowerShell process, so its exit code
+# can be checked. The configurations only manage folders under TestDrive, so nothing
+# outside the test folder is touched and no administrator rights are needed.
+
+BeforeAll {
+    $script = Join-Path (Split-Path $PSScriptRoot -Parent) 'Apply-DesiredStateConfiguration.ps1'
+
+    # Runs the orchestrator for this machine with the given configuration blocks.
+    # Returns the exit code, the console output and the -ResultPath report.
+    function Invoke-Orchestrator {
+        param (
+            [object[]]$Blocks,
+            [switch]$WhatIf,
+            [string]$RawJson
+        )
+
+        $configPath = Join-Path $TestDrive 'config.json'
+        $resultPath = Join-Path $TestDrive 'result.json'
+        Remove-Item -LiteralPath $resultPath -ErrorAction SilentlyContinue
+
+        if ($RawJson) {
+            Set-Content -LiteralPath $configPath -Value $RawJson
+        } else {
+            ConvertTo-Json -InputObject @($Blocks) -Depth 10 | Set-Content -LiteralPath $configPath
+        }
+
+        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script,
+                       '-ConfigurationPath', $configPath, '-ResultPath', $resultPath)
+        if ($WhatIf) { $arguments += '-WhatIf' }
+
+        # Continue: the child's error output must be captured, not thrown here.
+        $ErrorActionPreference = 'Continue'
+        $output = & powershell.exe @arguments 2>&1 | Out-String
+        $exitCode = $LASTEXITCODE
+
+        [pscustomobject]@{
+            ExitCode = $exitCode
+            Output   = $output
+            Report   = if (Test-Path -LiteralPath $resultPath) { Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json } else { $null }
+        }
+    }
+
+    function New-Block {
+        param([object[]]$Directories)
+        [pscustomobject]@{
+            TargetMachineNames = @($env:COMPUTERNAME)
+            Directories        = @($Directories)
+        }
+    }
+
+    # A drive letter that does not exist, to make a folder fail to be created.
+    $missingDrive = [char[]](68..90) | Where-Object { -not (Test-Path "$($_):\") } | Select-Object -Last 1
+}
+
+Describe 'Apply-DesiredStateConfiguration.ps1' {
+
+    BeforeEach {
+        $dirA = Join-Path $TestDrive ('a' + [guid]::NewGuid().ToString('N'))
+        $dirB = Join-Path $TestDrive ('b' + [guid]::NewGuid().ToString('N'))
+    }
+
+    It 'applies the configuration, exits 0 and reports Changed, then Unchanged on the next run' {
+        $blocks = New-Block @([pscustomobject]@{ Path = $dirA })
+
+        $run = Invoke-Orchestrator $blocks
+        $run.ExitCode | Should -Be 0
+        Test-Path -LiteralPath $dirA | Should -BeTrue
+        $run.Report.Changed | Should -Be 1
+        $run.Report.Results[0].Status | Should -Be 'Changed'
+        $run.Output | Should -Match 'Summary'
+
+        $second = Invoke-Orchestrator $blocks
+        $second.ExitCode | Should -Be 0
+        $second.Report.Unchanged | Should -Be 1
+        $second.Report.Changed | Should -Be 0
+    }
+
+    It 'changes nothing with -WhatIf, exits 0 and lists what would change' {
+        $run = Invoke-Orchestrator (New-Block @([pscustomobject]@{ Path = $dirA })) -WhatIf
+
+        $run.ExitCode | Should -Be 0
+        Test-Path -LiteralPath $dirA | Should -BeFalse
+        $run.Report.WhatIf | Should -BeTrue
+        $run.Report.Changed | Should -Be 1
+        $run.Output | Should -Match 'would change'
+    }
+
+    It 'exits 1 when a resource fails, and still applies the others (review B17)' {
+        $blocks = New-Block @(
+            [pscustomobject]@{ Path = "$($missingDrive):\WinDSC-test" },
+            [pscustomobject]@{ Path = $dirB }
+        )
+
+        $run = Invoke-Orchestrator $blocks
+        $run.ExitCode | Should -Be 1
+        $run.Report.Failed | Should -Be 1
+        Test-Path -LiteralPath $dirB | Should -BeTrue
+        $run.Output | Should -Match 'failed resource'
+    }
+
+    It 'runs from any working directory (review B16)' {
+        Push-Location ([System.IO.Path]::GetTempPath())
+        try {
+            $run = Invoke-Orchestrator (New-Block @([pscustomobject]@{ Path = $dirA }))
+        } finally {
+            Pop-Location
+        }
+        $run.ExitCode | Should -Be 0
+        Test-Path -LiteralPath $dirA | Should -BeTrue
+    }
+
+    It 'exits 1 when the configuration is not valid JSON' {
+        $run = Invoke-Orchestrator -RawJson '{ not json'
+        $run.ExitCode | Should -Be 1
+    }
+
+    It 'warns and exits 0 when no block targets this machine' {
+        $block = [pscustomobject]@{ TargetMachineNames = @('NOT-THIS-MACHINE'); Directories = @([pscustomobject]@{ Path = $dirA }) }
+        $run = Invoke-Orchestrator $block
+
+        $run.ExitCode | Should -Be 0
+        $run.Output | Should -Match 'No configuration found'
+        Test-Path -LiteralPath $dirA | Should -BeFalse
+    }
+}

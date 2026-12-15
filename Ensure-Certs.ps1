@@ -1,8 +1,25 @@
-[CmdletBinding()]
+<#
+.SYNOPSIS
+    Installs certificates from PFX files into the Personal (My) store, sets private key
+    permissions, or removes certificates by thumbprint. Supports -WhatIf.
+
+.PARAMETER Config
+    The Certificates array from the machine configuration.
+
+.PARAMETER CertificateFolder
+    Folder that holds the PFX files named by each certificate's SecureFile. Defaults to
+    the Certificates folder next to this script, where the pipeline downloads them.
+#>
+[CmdletBinding(SupportsShouldProcess = $true)]
 param (
     [Parameter(Mandatory=$true)]
-    [array]$Config
+    [array]$Config,
+
+    [Parameter(Mandatory = $false)]
+    [string]$CertificateFolder = (Join-Path $PSScriptRoot 'Certificates')
 )
+
+. (Join-Path $PSScriptRoot 'WinDSC.Common.ps1')
 
 # Returns the file that holds a certificate's private key, or $null.
 # Handles both key types Windows uses:
@@ -59,48 +76,59 @@ foreach ($cert in $Config) {
     }
 
     if ($ensure -eq "Absent") {
+        $result = New-WinDSCResult -Resource 'Certificate' -Name ([string]$cert.Thumbprint)
         if (-not $cert.Thumbprint) {
-            Write-Warning "Certificate Ensure is Absent, but Thumbprint is missing. Cannot remove."
+            Add-WinDSCFailure -Result $result -Message "Certificate Ensure is Absent, but Thumbprint is missing. Cannot remove."
+            Complete-WinDSCResult -Result $result
             continue
         }
         $thumbprintToRemove = $cert.Thumbprint -replace "\s",""
+        $result.Name = $thumbprintToRemove
 
-        Write-Host "Ensuring certificate ($thumbprintToRemove) is removed from $storeLocation\My..." -ForegroundColor Cyan
+        Write-Verbose "Ensuring certificate ($thumbprintToRemove) is removed from $storeLocation\My"
 
+        $store = $null
         try {
             $store = New-Object System.Security.Cryptography.X509Certificates.X509Store([System.Security.Cryptography.X509Certificates.StoreName]::My, $storeLocation)
             $store.Open('ReadWrite')
 
-            $existing = $store.Certificates | Where-Object { $_.Thumbprint -eq $thumbprintToRemove }
+            $existing = @($store.Certificates | Where-Object { $_.Thumbprint -eq $thumbprintToRemove })
 
-            if ($existing) {
-                Write-Host "  -> Removing certificate ($thumbprintToRemove)..." -ForegroundColor Yellow
-                foreach ($c in $existing) {
-                    $store.Remove($c)
+            if ($existing.Count -gt 0) {
+                if ($PSCmdlet.ShouldProcess("$storeLocation\My\$thumbprintToRemove", "Remove certificate")) {
+                    foreach ($c in $existing) {
+                        $store.Remove($c)
+                    }
                 }
-                Write-Host "  -> Certificate removed successfully." -ForegroundColor Green
+                Add-WinDSCChange -Result $result -Description "Removed certificate from $storeLocation\My"
             } else {
-                Write-Host "  -> Certificate ($thumbprintToRemove) is already absent." -ForegroundColor DarkGreen
+                Write-Verbose "Certificate ($thumbprintToRemove) is already absent."
             }
-            $store.Close()
         } catch {
-            Write-Error "Failed to remove certificate $thumbprintToRemove : $($_.Exception.Message)"
+            Add-WinDSCFailure -Result $result -Message "Failed to remove certificate ${thumbprintToRemove}: $($_.Exception.Message)"
+        } finally {
+            if ($store) { $store.Close() }
         }
+        Complete-WinDSCResult -Result $result
         continue
     }
 
+    $result = New-WinDSCResult -Resource 'Certificate' -Name ([string]$cert.SecureFile)
+
     if (-not $cert.SecureFile -or -not $cert.PasswordKey -or -not $cert.ManageForAccount) {
-        Write-Warning "Certificate configuration is missing SecureFile, PasswordKey, or ManageForAccount. Skipping."
+        Add-WinDSCFailure -Result $result -Message "Certificate configuration is missing SecureFile, PasswordKey, or ManageForAccount. Skipping."
+        Complete-WinDSCResult -Result $result
         continue
     }
 
     # Certificate drops will be placed here by the pipeline securely.
-    # Check that the file exists BEFORE resolving it: Resolve-Path throws on a missing
-    # file, which used to end the whole run instead of skipping this certificate.
-    $certPath = Join-Path (Join-Path (Get-Location).Path "Certificates") $cert.SecureFile
+    # Check that the file exists first: a missing file must skip this certificate,
+    # not end the whole run.
+    $certPath = Join-Path $CertificateFolder $cert.SecureFile
 
     if (-not (Test-Path -LiteralPath $certPath)) {
-        Write-Warning "Certificate file not found at: $certPath. Did the pipeline download it securely?"
+        Add-WinDSCFailure -Result $result -Message "Certificate file not found at: $certPath. Did the pipeline download it securely?"
+        Complete-WinDSCResult -Result $result
         continue
     }
 
@@ -108,18 +136,18 @@ foreach ($cert in $Config) {
     $certPassword = [Environment]::GetEnvironmentVariable($cert.PasswordKey)
 
     if (-not $certPassword) {
-        Write-Warning "Failed to resolve password variable '$($cert.PasswordKey)' from environment. Skipping $($cert.SecureFile)"
+        Add-WinDSCFailure -Result $result -Message "Failed to resolve password variable '$($cert.PasswordKey)' from environment. Skipping $($cert.SecureFile)"
+        Complete-WinDSCResult -Result $result
         continue
     }
 
-    Write-Host "Ensuring certificate $certPath is installed to $storeLocation\My..." -ForegroundColor Cyan
+    Write-Verbose "Ensuring certificate $certPath is installed to $storeLocation\My"
 
     $isMachineStore = $storeLocation -eq [System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine
     $store = $null
     $certObj = $null
 
     try {
-        # Load the certificate into memory to compute Thumbprint and validate Password
         $keyFlags =
             if ($isMachineStore) {
                 [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::MachineKeySet
@@ -128,17 +156,14 @@ foreach ($cert in $Config) {
                 [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet
             }
 
-        $keyFlags = $keyFlags `
-            -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet `
-            -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
-
-        $certObj = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
-            $certPath,
-            $certPassword,
-            $keyFlags
-        )
-
-        $thumbprint = $certObj.Thumbprint
+        # First read the PFX without persisting its key, to learn the thumbprint and check
+        # the password. Loading it with PersistKeySet writes a new private key file every
+        # time, which used to leave an orphaned key file on every run for a certificate
+        # that was already installed (and would be a change under -WhatIf).
+        $probe = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($certPath, $certPassword, $keyFlags)
+        $thumbprint = $probe.Thumbprint
+        $probe.Reset()
+        $result.Name = "$($cert.SecureFile) ($thumbprint)"
 
         # Open the Personal store based on the requested account context
         $store = New-Object System.Security.Cryptography.X509Certificates.X509Store([System.Security.Cryptography.X509Certificates.StoreName]::My, $storeLocation)
@@ -147,11 +172,16 @@ foreach ($cert in $Config) {
         $existing = $store.Certificates | Where-Object { $_.Thumbprint -eq $thumbprint }
 
         if (-not $existing) {
-            Write-Host "  -> Installing certificate ($thumbprint)..." -ForegroundColor Yellow
-            $store.Add($certObj)
-            Write-Host "  -> Certificate installed successfully." -ForegroundColor Green
+            if ($PSCmdlet.ShouldProcess("$storeLocation\My", "Install certificate $thumbprint from $($cert.SecureFile)")) {
+                $persistFlags = $keyFlags `
+                    -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet `
+                    -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
+                $certObj = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($certPath, $certPassword, $persistFlags)
+                $store.Add($certObj)
+            }
+            Add-WinDSCChange -Result $result -Description "Installed certificate in $storeLocation\My"
         } else {
-            Write-Host "  -> Certificate ($thumbprint) is already installed." -ForegroundColor DarkGreen
+            Write-Verbose "Certificate ($thumbprint) is already installed."
         }
 
         # --- Private key permissions (ReadAccessAccounts and/or Accounts) ---
@@ -169,8 +199,12 @@ foreach ($cert in $Config) {
                 $keyPath = Get-PrivateKeyFilePath -Certificate $installedCert
             }
 
-            if (-not $keyPath) {
-                Write-Warning "Could not locate the private key file for $thumbprint. Private key permissions were not set."
+            if (-not $installedCert) {
+                # Only under -WhatIf: the certificate was not installed.
+                Add-WinDSCChange -Result $result -Description "Set private key permissions"
+            }
+            elseif (-not $keyPath) {
+                Add-WinDSCFailure -Result $result -Message "Could not locate the private key file for $thumbprint. Private key permissions were not set."
             }
             else {
                 Write-Verbose "Private key file: $keyPath"
@@ -179,14 +213,29 @@ foreach ($cert in $Config) {
                 if ($cert.ReadAccessAccounts) {
                     try {
                         $acl = Get-Acl -Path $keyPath
+                        $grants = @()
                         foreach ($account in $cert.ReadAccessAccounts) {
                             $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($account, "Read", "Allow")
-                            $acl.SetAccessRule($rule)
-                            Write-Host "  -> Granted Read access to private key for: $account " -ForegroundColor Green
+                            $hasRead = $acl.Access | Where-Object {
+                                $_.AccessControlType -eq 'Allow' -and
+                                ($_.IdentityReference.Value -eq $account -or $_.IdentityReference.Value.EndsWith("\$account", [System.StringComparison]::OrdinalIgnoreCase)) -and
+                                ($_.FileSystemRights -band $rule.FileSystemRights) -eq $rule.FileSystemRights
+                            }
+                            if (-not $hasRead) {
+                                $acl.SetAccessRule($rule)
+                                $grants += $account
+                            }
                         }
-                        Set-Acl -Path $keyPath -AclObject $acl
+                        if ($grants.Count -gt 0) {
+                            $description = "Granted Read on the private key to $($grants -join ', ')"
+                            if ($PSCmdlet.ShouldProcess($keyPath, $description)) {
+                                # Writes only the access rules, not the owner.
+                                [System.IO.File]::SetAccessControl($keyPath, $acl)
+                            }
+                            Add-WinDSCChange -Result $result -Description $description
+                        }
                     } catch {
-                        Write-Warning "Failed to set Private Key ACLs for $thumbprint on $keyPath : $_"
+                        Add-WinDSCFailure -Result $result -Message "Failed to set Private Key ACLs for $thumbprint on ${keyPath}: $_"
                     }
                 }
 
@@ -205,7 +254,7 @@ foreach ($cert in $Config) {
                         $permission = $entry.Value
 
                         if (-not $permissionMap.ContainsKey($permission)) {
-                            Write-Warning "Unsupported permission '$permission' for $account - skipping"
+                            Add-WinDSCFailure -Result $result -Message "Unsupported private key permission '$permission' for $account. Use Read or FullControl."
                             continue
                         }
 
@@ -218,6 +267,7 @@ foreach ($cert in $Config) {
                         }
 
                         $needsUpdate = $true
+                        $replace = $false
 
                         if ($existingRule) {
 
@@ -240,26 +290,37 @@ foreach ($cert in $Config) {
                             }
                             else {
                                 # Wrong permission: remove the existing rule before granting again
-                                Write-Host "Replacing incorrect permission for $account"
-                                icacls $keyPath /remove "$account" | Out-Null
+                                $replace = $true
                             }
                         }
 
-                        if ($needsUpdate) {
-                            Write-Host "Applying $permission permission for $account"
+                        if (-not $needsUpdate) {
+                            Write-Verbose "Private key permission for $account is already $permission"
+                            continue
+                        }
+
+                        $description = "Granted $permission on the private key to $account"
+                        if ($PSCmdlet.ShouldProcess($keyPath, $description)) {
+                            if ($replace) {
+                                icacls $keyPath /remove "$account" | Out-Null
+                            }
                             icacls $keyPath /grant "$($account):$requiredRight" | Out-Null
+                            if ($LASTEXITCODE -ne 0) {
+                                Add-WinDSCFailure -Result $result -Message "icacls could not grant $permission on the private key of $thumbprint to $account (exit code $LASTEXITCODE)."
+                                continue
+                            }
                         }
-                        else {
-                            Write-Host "Permission already correct for $account - skipping"
-                        }
+                        Add-WinDSCChange -Result $result -Description $description
                     }
                 }
             }
         }
     } catch {
-        Write-Error "Failed to install certificate $certPath : $($_.Exception.Message)"
+        Add-WinDSCFailure -Result $result -Message "Failed to install certificate ${certPath}: $($_.Exception.Message)"
     } finally {
         if ($store) { $store.Close() }
         if ($certObj) { $certObj.Reset() }
     }
+
+    Complete-WinDSCResult -Result $result
 }

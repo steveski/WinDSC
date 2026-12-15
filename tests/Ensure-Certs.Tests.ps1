@@ -35,6 +35,7 @@ Describe 'Ensure-Certs.ps1' {
         BeforeEach {
             Push-Location $TestDrive
             $ErrorActionPreference = 'Stop'
+            $certFolder = Join-Path $TestDrive 'Certificates'
         }
 
         AfterEach {
@@ -46,8 +47,8 @@ Describe 'Ensure-Certs.ps1' {
             $env:WinDscTestPfxPassword = 'x'
             $config = @([pscustomobject]@{ SecureFile = 'missing.pfx'; PasswordKey = 'WinDscTestPfxPassword'; ManageForAccount = 'Computer' })
 
-            { & $script -Config $config 3>$null 6>$null } | Should -Not -Throw
-            $warnings = & $script -Config $config 3>&1 6>$null
+            { & $script -CertificateFolder $certFolder -Config $config 3>$null 6>$null } | Should -Not -Throw
+            $warnings = & $script -CertificateFolder $certFolder -Config $config 3>&1 6>$null
             ($warnings -join "`n") | Should -Match 'Certificate file not found'
         }
 
@@ -56,18 +57,65 @@ Describe 'Ensure-Certs.ps1' {
             Set-Content -Path (Join-Path $TestDrive 'Certificates\present.pfx') -Value 'not a real pfx'
             $config = @([pscustomobject]@{ SecureFile = 'present.pfx'; PasswordKey = 'WinDscTestPfxPassword'; ManageForAccount = 'Computer' })
 
-            $warnings = & $script -Config $config 3>&1 6>$null
+            $warnings = & $script -CertificateFolder $certFolder -Config $config 3>&1 6>$null
             ($warnings -join "`n") | Should -Match "Failed to resolve password variable 'WinDscTestPfxPassword'"
         }
 
         It 'warns when required fields are missing' {
-            $warnings = & $script -Config @([pscustomobject]@{ SecureFile = 'x.pfx' }) 3>&1 6>$null
+            $warnings = & $script -CertificateFolder $certFolder -Config @([pscustomobject]@{ SecureFile = 'x.pfx' }) 3>&1 6>$null
             ($warnings -join "`n") | Should -Match 'missing SecureFile, PasswordKey, or ManageForAccount'
         }
 
         It 'warns when Ensure = Absent has no thumbprint' {
-            $warnings = & $script -Config @([pscustomobject]@{ Ensure = 'Absent'; ManageForAccount = 'Computer' }) 3>&1 6>$null
+            $warnings = & $script -CertificateFolder $certFolder -Config @([pscustomobject]@{ Ensure = 'Absent'; ManageForAccount = 'Computer' }) 3>&1 6>$null
             ($warnings -join "`n") | Should -Match 'Thumbprint is missing'
+        }
+    }
+
+    Context 'results and -WhatIf (review I1)' {
+
+        BeforeEach {
+            $certFolder = Join-Path $TestDrive 'Certificates'
+            New-Item -ItemType Directory -Path $certFolder -Force | Out-Null
+            $env:WinDscTestPfxPassword = 'Test-Pfx-Password-1'
+        }
+
+        AfterEach {
+            Remove-Item Env:\WinDscTestPfxPassword -ErrorAction SilentlyContinue
+        }
+
+        It 'records a missing PFX file as Failed' {
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            & $script -CertificateFolder $certFolder -Config @([pscustomobject]@{ SecureFile = 'missing.pfx'; PasswordKey = 'WinDscTestPfxPassword'; ManageForAccount = 'Computer' }) 3>$null
+
+            $WinDSCRunResults.Count | Should -Be 1
+            $WinDSCRunResults[0].Status | Should -Be 'Failed'
+        }
+
+        It 'under -WhatIf installs nothing and leaves no private key file behind' {
+            $certificate = New-InMemoryCertificate -KeyType RSA
+            $thumbprint = $certificate.Thumbprint
+            [System.IO.File]::WriteAllBytes((Join-Path $certFolder 'test.pfx'), $certificate.Export('Pfx', $env:WinDscTestPfxPassword))
+
+            # Imported keys land in the CAPI (Crypto\RSA\<SID>) or CNG (Crypto\Keys) folder,
+            # depending on the key; watch both.
+            $userKeyFolders = @(
+                (Join-Path $env:APPDATA ("Microsoft\Crypto\RSA\" + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)),
+                (Join-Path $env:APPDATA 'Microsoft\Crypto\Keys')
+            )
+            $keysBefore = @(Get-ChildItem -LiteralPath $userKeyFolders -Force -ErrorAction SilentlyContinue | ForEach-Object FullName)
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+
+            & $script -CertificateFolder $certFolder -Config @([pscustomobject]@{ SecureFile = 'test.pfx'; PasswordKey = 'WinDscTestPfxPassword'; ManageForAccount = 'User' }) -WhatIf 6>$null
+
+            $leftBehind = @(Get-ChildItem -LiteralPath $userKeyFolders -Force -ErrorAction SilentlyContinue |
+                ForEach-Object FullName | Where-Object { $keysBefore -notcontains $_ })
+            # Not deleted automatically: another program could have created a key meanwhile.
+
+            $WinDSCRunResults[0].Status | Should -Be 'Changed'
+            $WinDSCRunResults[0].Name | Should -Match $thumbprint
+            Test-Path "Cert:\CurrentUser\My\$thumbprint" | Should -BeFalse
+            $leftBehind.Count | Should -Be 0
         }
     }
 

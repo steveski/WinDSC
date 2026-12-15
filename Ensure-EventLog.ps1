@@ -18,12 +18,16 @@
             "LogName": "MyCustomLog"
         }
     }
+
+    Supports -WhatIf.
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param (
     [Parameter(Mandatory = $true)]
     [object]$Config
 )
+
+. (Join-Path $PSScriptRoot 'WinDSC.Common.ps1')
 
 # Ensure the config we received handles PowerShell's PSCustomObject gracefully
 $eventLogsObject = $Config
@@ -47,36 +51,42 @@ foreach ($property in $eventLogsObject.PSObject.Properties) {
     if (-not $ensure) { $ensure = "Present" }
 
     Write-Verbose "Ensuring Event Log Source: '$sourceName' in Log: '$logName' (Ensure: $ensure)"
+    $result = New-WinDSCResult -Resource 'EventLogSource' -Name $sourceName
 
     if ($ensure -eq "Absent") {
         try {
             if ([System.Diagnostics.EventLog]::SourceExists($sourceName)) {
-                Write-Verbose "Removing Event Source '$sourceName'."
-                [System.Diagnostics.EventLog]::DeleteEventSource($sourceName)
-                Write-Host "Removed Event Source: $sourceName" -ForegroundColor DarkYellow
+                if ($PSCmdlet.ShouldProcess($sourceName, "Remove event log source")) {
+                    [System.Diagnostics.EventLog]::DeleteEventSource($sourceName)
+                }
+                Add-WinDSCChange -Result $result -Description "Removed event log source"
             }
         } catch {
-            Write-Warning "Failed to remove Event Log source '$sourceName'. Error: $_"
+            Add-WinDSCFailure -Result $result -Message "Failed to remove Event Log source '$sourceName'. Error: $_"
         }
+        Complete-WinDSCResult -Result $result
         continue
     }
 
     try {
         if (-not [System.Diagnostics.EventLog]::SourceExists($sourceName)) {
-            Write-Verbose "Creating Event Source '$sourceName' for Log '$logName'."
-            New-EventLog -LogName $logName -Source $sourceName -ErrorAction Stop
+            if ($PSCmdlet.ShouldProcess($sourceName, "Create event log source in log '$logName'")) {
+                New-EventLog -LogName $logName -Source $sourceName -ErrorAction Stop
+            }
+            Add-WinDSCChange -Result $result -Description "Created event log source in log '$logName'"
         } else {
             # Check if existing source is associated with the correct log
             $existingLog = [System.Diagnostics.EventLog]::LogNameFromSourceName($sourceName, ".")
             if ($existingLog -ne $logName) {
-                Write-Warning "Source '$sourceName' exists but is associated with log '$existingLog', not the requested '$logName'. To change this, you typically need to delete the source first, which this script won't do automatically."
+                Add-WinDSCFailure -Result $result -Message "Source '$sourceName' exists but is associated with log '$existingLog', not the requested '$logName'. Moving a source means deleting it first, which this script does not do automatically."
             } else {
                 Write-Verbose "Event Source '$sourceName' already exists and is associated with Log '$logName'."
             }
         }
     } catch {
-        Write-Error "Failed to ensure Event Log source '$sourceName'. Ensure the script is running as Administrator. Error: $_"
+        Add-WinDSCFailure -Result $result -Message "Failed to ensure Event Log source '$sourceName'. Ensure the script is running as Administrator. Error: $_"
     }
+    Complete-WinDSCResult -Result $result
 
     # The user request mentioned EventId and Level, which implies they want to *write* an event,
     # but the task of a DSC configuration is usually to *create* the structure (the log/source).

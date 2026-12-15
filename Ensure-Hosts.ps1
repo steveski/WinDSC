@@ -18,8 +18,10 @@
 .PARAMETER HostsFilePath
     Path of the hosts file to manage. Defaults to the system hosts file.
     Mainly useful for testing against a copy.
+
+    Supports -WhatIf.
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param (
     [Parameter(Mandatory = $true)]
     [object]$Config,
@@ -30,9 +32,13 @@ param (
 
 $hostsFilePath = $HostsFilePath
 
+. (Join-Path $PSScriptRoot 'WinDSC.Common.ps1')
+
 # We must run elevated to write to the hosts file
 if (-not (Test-Path $hostsFilePath)) {
-    Write-Warning "Hosts file not found at $hostsFilePath"
+    $result = New-WinDSCResult -Resource 'HostsFile' -Name $hostsFilePath
+    Add-WinDSCFailure -Result $result -Message "Hosts file not found at $hostsFilePath"
+    Complete-WinDSCResult -Result $result
     return
 }
 
@@ -46,9 +52,11 @@ if ($hostsArray.Count -gt 0) {
         $hostname = $hostConfig.HostName
         $ip = $hostConfig.IpAddress
         $ensure = if ($hostConfig.Ensure) { $hostConfig.Ensure } else { "Present" }
+        $result = New-WinDSCResult -Resource 'HostsEntry' -Name ([string]$hostname)
 
         if (-not $hostname) {
-            Write-Warning "Invalid host entry found. HostName missing. Skipping."
+            Add-WinDSCFailure -Result $result -Message "Invalid host entry found. HostName missing. Skipping."
+            Complete-WinDSCResult -Result $result
             continue
         }
 
@@ -57,7 +65,8 @@ if ($hostsArray.Count -gt 0) {
         if ($ensure -ne "Absent") {
             $parsedIp = $null
             if (-not $ip -or -not [System.Net.IPAddress]::TryParse($ip, [ref]$parsedIp)) {
-                Write-Warning "Host entry '$hostname' has a missing or invalid IpAddress ('$ip'). Skipping."
+                Add-WinDSCFailure -Result $result -Message "Host entry '$hostname' has a missing or invalid IpAddress ('$ip'). Skipping."
+                Complete-WinDSCResult -Result $result
                 continue
             }
         }
@@ -86,8 +95,7 @@ if ($hostsArray.Count -gt 0) {
                     $matchFound = $true
                     
                     if ($ensure -eq "Absent") {
-                        Write-Host "Removing explicit host entry: $hostname" -ForegroundColor DarkYellow
-                        
+                        $changeDescription = "Remove $hostname"
                         $keptHostNames = $lineHostNames | Where-Object { $_ -ne $hostname }
                         if ($keptHostNames.Count -eq 0) {
                             $lineKept = $false
@@ -104,7 +112,7 @@ if ($hostsArray.Count -gt 0) {
                         }
                         $contentModified = $true
                     } elseif ($lineIp -ne $ip) {
-                        Write-Verbose "Updating IP for $hostname from $lineIp to $ip"
+                        $changeDescription = "Change the IP address of $hostname from $lineIp to $ip"
                         $replacementLine = "$ip"
                         foreach ($name in $lineHostNames) {
                             $replacementLine += "`t$name"
@@ -125,24 +133,26 @@ if ($hostsArray.Count -gt 0) {
         }
 
         if (-not $matchFound -and $ensure -eq "Present") {
-            if (-not $ip) {
-                Write-Warning "Cannot add host entry for '$hostname'. IP address is missing."
-                continue
-            }
-            Write-Verbose "Hostname '$hostname' not found. Appending to hosts file."
+            $changeDescription = "Add $ip $hostname"
             $newContent += "$ip`t$hostname"
             $contentModified = $true
         }
 
         if ($contentModified) {
-            try {
-                $newContent | Set-Content -Path $hostsFilePath -Force
-                Write-Verbose "Hosts file updated successfully for $hostname."
-            } catch {
-                Write-Error "Failed to update hosts file. Ensure script is running as Administrator. Error: $_"
+            if ($PSCmdlet.ShouldProcess($hostsFilePath, $changeDescription)) {
+                try {
+                    $newContent | Set-Content -Path $hostsFilePath -Force -ErrorAction Stop
+                    Add-WinDSCChange -Result $result -Description $changeDescription
+                } catch {
+                    Add-WinDSCFailure -Result $result -Message "Failed to update the hosts file for $hostname. Ensure the script is running as Administrator. Error: $_"
+                }
+            } else {
+                Add-WinDSCChange -Result $result -Description $changeDescription
             }
         } else {
             Write-Verbose "Host entry for $hostname is already in the desired state."
         }
+
+        Complete-WinDSCResult -Result $result
     }
 }

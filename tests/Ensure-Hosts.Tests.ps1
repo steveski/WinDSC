@@ -66,9 +66,31 @@ Describe 'Ensure-Hosts.ps1' {
         Get-Content $hostsFile -Raw | Should -Be $before
     }
 
-    It 'skips a Present entry with an invalid IP' {
+    It 'skips a Present entry with an invalid IP, and reports it as Failed' {
         $before = Get-Content $hostsFile -Raw
+        $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
         Invoke-EnsureHosts @([pscustomobject]@{ HostName = 'bad.local'; IpAddress = '999.1.1.1' })
         Get-Content $hostsFile -Raw | Should -Be $before
+        $WinDSCRunResults[0].Status | Should -Be 'Failed'
+    }
+
+    It 'reports one result per entry: Changed, then Unchanged on the next run' {
+        $entries = @([pscustomobject]@{ HostName = 'new.local'; IpAddress = '10.9.9.9' }, [pscustomobject]@{ HostName = 'site1.local'; IpAddress = '10.0.0.5' })
+        $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+        Invoke-EnsureHosts $entries
+        @($WinDSCRunResults | ForEach-Object Status) | Should -Be @('Changed', 'Unchanged')
+
+        $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+        Invoke-EnsureHosts $entries
+        @($WinDSCRunResults | ForEach-Object Status) | Should -Be @('Unchanged', 'Unchanged')
+    }
+
+    It 'leaves the file untouched under -WhatIf but lists the change (review I1)' {
+        $before = Get-Content $hostsFile -Raw
+        $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+        & $script -Config ([pscustomobject]@{ Hosts = @([pscustomobject]@{ HostName = 'site1.local'; IpAddress = '10.1.1.1' }) }) -HostsFilePath $hostsFile -WhatIf 6>$null
+
+        Get-Content $hostsFile -Raw | Should -Be $before
+        $WinDSCRunResults[0].Changes[0] | Should -Be 'Change the IP address of site1.local from 10.0.0.5 to 10.1.1.1'
     }
 }

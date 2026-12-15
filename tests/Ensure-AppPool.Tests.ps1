@@ -7,6 +7,7 @@ BeforeAll {
     function New-WebAppPool { param($Name) }
     function Remove-WebAppPool { param($Name) }
     function Set-WebConfigurationProperty { param($PSPath, $Filter, $Name, $Value, $Location) }
+    function Get-WebConfigurationProperty { param($PSPath, $Filter, $Name, $Location) }
 }
 
 Describe 'Ensure-AppPool.ps1' {
@@ -22,13 +23,17 @@ Describe 'Ensure-AppPool.ps1' {
             managedPipelineMode   = 'Integrated'
         }
 
+        $iis = @{ PoolExists = $true }
+
         Mock Import-Module {}
-        Mock Test-Path { $true } -ParameterFilter { "$Path" -like 'IIS:*' }
+        Mock Test-Path { $iis.PoolExists } -ParameterFilter { "$Path" -like 'IIS:*' }
         Mock Get-Item { $pool } -ParameterFilter { "$Path" -like 'IIS:*' }
+        Mock Get-ItemProperty {} -ParameterFilter { "$Path" -like 'IIS:*' }
+        Mock Get-WebConfigurationProperty {}
         Mock Set-Item {}
         Mock Set-ItemProperty {}
         Mock Set-WebConfigurationProperty {}
-        Mock New-WebAppPool {}
+        Mock New-WebAppPool { $iis.PoolExists = $true }
         Mock Write-Host {}
     }
 
@@ -57,11 +62,12 @@ Describe 'Ensure-AppPool.ps1' {
             Should -Invoke Set-Item -Times 0 -Exactly
         }
 
-        It 'creates the pool when it does not exist' {
-            Mock Test-Path { $false } -ParameterFilter { "$Path" -like 'IIS:*' }
-            & $script -Config ([pscustomobject]@{ Name = 'Pool1' })
+        It 'creates the pool when it does not exist, then applies its settings' {
+            $iis.PoolExists = $false
+            & $script -Config ([pscustomobject]@{ Name = 'Pool1'; ManagedPipelineMode = 'Classic' })
 
             Should -Invoke New-WebAppPool -Times 1 -Exactly -ParameterFilter { $Name -eq 'Pool1' }
+            Should -Invoke Set-Item -Times 1 -Exactly
         }
     }
 
@@ -99,13 +105,25 @@ Describe 'Ensure-AppPool.ps1' {
             }
         }
 
-        It 'skips a configuration path that is not under the pool''s <add> element' {
+        It 'skips a configuration path that is not under the pool''s <add> element, and reports it as Failed' {
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
             & $script -Config ([pscustomobject]@{
                 Name = 'Pool1'
                 AdvancedSettings = [pscustomobject]@{ 'system.applicationHost/applicationPoolDefaults.startMode' = 'AlwaysRunning' }
             }) 3>$null
 
             Should -Invoke Set-WebConfigurationProperty -Times 0 -Exactly
+            $WinDSCRunResults[0].Status | Should -Be 'Failed'
+        }
+
+        It 'does not set a property that already has the configured value' {
+            Mock Get-ItemProperty { [pscustomobject]@{ Value = 'AlwaysRunning' } } -ParameterFilter { $Name -eq 'startMode' }
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+
+            & $script -Config ([pscustomobject]@{ Name = 'Pool1'; AdvancedSettings = [pscustomobject]@{ StartMode = 'AlwaysRunning' } })
+
+            Should -Invoke Set-ItemProperty -Times 0 -Exactly
+            $WinDSCRunResults[0].Status | Should -Be 'Unchanged'
         }
     }
 
@@ -125,10 +143,69 @@ Describe 'Ensure-AppPool.ps1' {
             Should -Invoke Write-Host -Times 0 -Exactly -ParameterFilter { "$Object" -match 'S3cret' }
         }
 
+        It 'does not set the identity again when account and password are already current (review B21)' {
+            Mock Get-ItemProperty { 'DOMAIN\svc' }   -ParameterFilter { $Name -eq 'processModel.userName' }
+            Mock Get-ItemProperty { 'SpecificUser' } -ParameterFilter { $Name -eq 'processModel.identityType' }
+            Mock Get-ItemProperty { 'S3cret!' }      -ParameterFilter { $Name -eq 'processModel.password' }
+
+            & $script -Config ([pscustomobject]@{ Name = 'Pool1'; IdentityName = 'DOMAIN\svc' }) -SvcAccount 'DOMAIN\svc' -SvcAccountPwd 'S3cret!'
+
+            Should -Invoke Set-ItemProperty -Times 0 -Exactly -ParameterFilter { $Name -eq 'processModel' }
+        }
+
+        It 'sets the identity again when the password has changed' {
+            Mock Get-ItemProperty { 'DOMAIN\svc' }   -ParameterFilter { $Name -eq 'processModel.userName' }
+            Mock Get-ItemProperty { 'SpecificUser' } -ParameterFilter { $Name -eq 'processModel.identityType' }
+            Mock Get-ItemProperty { 'Old-Pwd' }      -ParameterFilter { $Name -eq 'processModel.password' }
+
+            & $script -Config ([pscustomobject]@{ Name = 'Pool1'; IdentityName = 'DOMAIN\svc' }) -SvcAccount 'DOMAIN\svc' -SvcAccountPwd 'S3cret!'
+
+            Should -Invoke Set-ItemProperty -Times 1 -Exactly -ParameterFilter { $Name -eq 'processModel' }
+        }
+
+        It 'does not set an empty identity when neither IdentityName nor -SvcAccount is given' {
+            & $script -Config ([pscustomobject]@{ Name = 'Pool1' })
+
+            Should -Invoke Set-ItemProperty -Times 0 -Exactly -ParameterFilter { $Name -eq 'processModel' }
+        }
+
+        It 'never puts the password in the results' {
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            & $script -Config ([pscustomobject]@{ Name = 'Pool1'; IdentityName = 'DOMAIN\svc' }) -SvcAccount 'DOMAIN\svc' -SvcAccountPwd 'S3cret!'
+
+            ($WinDSCRunResults[0].Changes -join "`n") | Should -Match 'DOMAIN'
+            ($WinDSCRunResults[0].Changes -join "`n") | Should -Not -Match 'S3cret'
+        }
+
         It 'does not set the identity when IdentityName does not match' {
             & $script -Config ([pscustomobject]@{ Name = 'Pool1'; IdentityName = 'DOMAIN\other' }) -SvcAccount 'DOMAIN\svc' -SvcAccountPwd 'x'
 
             Should -Invoke Set-ItemProperty -Times 0 -Exactly -ParameterFilter { $Name -eq 'processModel' }
+        }
+    }
+
+    Context '-WhatIf (review I1)' {
+
+        It 'changes nothing on an existing pool but lists the changes' {
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            & $script -Config ([pscustomobject]@{
+                Name = 'Pool1'; ManagedPipelineMode = 'Classic'; IdentityName = 'DOMAIN\svc'
+                AdvancedSettings = [pscustomobject]@{ StartMode = 'AlwaysRunning' }
+            }) -SvcAccount 'DOMAIN\svc' -SvcAccountPwd 'x' -WhatIf
+
+            Should -Invoke Set-Item -Times 0 -Exactly
+            Should -Invoke Set-ItemProperty -Times 0 -Exactly
+            $WinDSCRunResults[0].Status | Should -Be 'Changed'
+            $WinDSCRunResults[0].Changes.Count | Should -Be 3
+        }
+
+        It 'does not create a missing pool' {
+            $iis.PoolExists = $false
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            & $script -Config ([pscustomobject]@{ Name = 'Pool1' }) -WhatIf
+
+            Should -Invoke New-WebAppPool -Times 0 -Exactly
+            ($WinDSCRunResults[0].Changes -join "`n") | Should -Match 'Created app pool'
         }
     }
 

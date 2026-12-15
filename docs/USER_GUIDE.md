@@ -78,6 +78,7 @@ Despite the name, WinDSC does **not** use the PowerShell Desired State Configura
 | `Ensure-Hosts.ps1` | Adds, updates or removes entries in `%windir%\System32\drivers\etc\hosts`. |
 | `Ensure-EventLog.ps1` | Creates or removes Event Log sources. |
 | `Ensure-Certs.ps1` | Imports PFX certificates and grants private-key access, or removes certificates by thumbprint. |
+| `WinDSC.Common.ps1` | Shared helpers used by all the scripts: per-resource results for the run summary, and setting an IIS property only when it differs. Must be deployed with the other scripts. |
 | `Convert-Tokens.ps1` | Replaces `#{Token}#` placeholders in a file or folder with values from environment variables or a hashtable. |
 | `Export-IISConfiguration.ps1` | Reads an existing IIS site, its applications and its pools, and writes them out as text or as JSON in roughly the WinDSC schema. |
 | `Apply-DesiredStateConfiguration.yml` | Azure DevOps YAML pipeline that packages the scripts, deploys them to an environment of registered VMs, downloads certificates, substitutes tokens and runs the orchestrator. |
@@ -95,7 +96,7 @@ Despite the name, WinDSC does **not** use the PowerShell Desired State Configura
 
 | Requirement | Detail |
 |---|---|
-| Operating system | Windows Server 2016 or later. The `ServerManager` module is needed for feature management. On a client OS the feature step is skipped with a warning. |
+| Operating system | Windows Server 2016 or later. The `ServerManager` module is needed for feature management. On a client OS the feature step is skipped and reported as `Failed`, so remove `EnabledFeatures`/`DisabledFeatures` from blocks that target client machines. |
 | PowerShell | Windows PowerShell 5.1. The scripts use the `WebAdministration` module, which is designed for Windows PowerShell. PowerShell 7 is not supported. |
 | IIS | The `Web-Server` role and `Web-Scripting-Tools` (IIS Management Scripts and Tools, which supplies the `WebAdministration` module) must be installed before any IIS resource is processed. You can install them in the same run through `EnabledFeatures`, because features are processed before IIS resources. |
 | ASP.NET | `machineKey` and other `system.web/*` settings only take effect when ASP.NET 4.x is installed (for example the `Web-Asp-Net45` feature). |
@@ -135,15 +136,63 @@ Notes:
 
 - **Matching** compares `$env:COMPUTERNAME` (the NetBIOS name) with each entry in `TargetMachineNames`. The comparison is exact and not case-sensitive. Wildcards, FQDNs and IP addresses are not supported.
 - **Multiple matches:** every block that lists the machine is applied, in file order. You can use this deliberately, for example a "common baseline" block followed by a "role-specific" block. The same resource defined in two blocks is applied twice, and the last one wins.
-- **No match:** the script prints a warning and exits successfully without changing anything.
-- **Working directory:** the orchestrator calls helpers as `.\Ensure-*.ps1`, and the certificate step reads `.\Certificates\`. **Always run it from the folder that contains the scripts.**
+- **No match:** the script prints a warning and exits successfully (exit code 0) without changing anything.
+- **Script location:** the helper scripts, `WinDSC.Common.ps1` and the `Certificates\` folder are found next to `Apply-DesiredStateConfiguration.ps1`, whatever the working directory is.
 - **Certificates are processed last.** An HTTPS binding created in step 3 cannot reference a certificate imported in step 6 during the same run. WinDSC does not bind certificates to sites at all (see [section 13](#13-known-limitations)).
 
-### 4.2 Idempotency and error behaviour
+### 4.2 Idempotency, results and exit code
 
-Each resource is checked before it is changed. Running the same configuration twice should make no further functional changes. Two exceptions: NTFS ACLs and the app pool identity are written on every run.
+Each resource is compared with the configuration before anything is changed, and only differences are applied. A second run of the same configuration reports every resource as **Unchanged**. IIS values are compared as text, case-insensitively (`true`/`True`, `100`/`"100"`, `00:20:00`). Values that are collections or objects cannot be compared, so they are written, and reported as a change, on every run.
 
-Most failures inside a resource, such as a bad IIS property name or a failed share grant, are reported as **warnings** and the run continues. A few failures are **terminating** and stop the run: an invalid time zone, an event source that cannot be created, or a certificate that cannot be imported (for example, a wrong password). Because of this split, a run that exits successfully can still contain warnings. Always review the output (see [section 12](#12-operations-and-troubleshooting)).
+Every resource gets one of three results:
+
+| Result | Meaning |
+|---|---|
+| `Unchanged` | Already in the desired state. Nothing was done. |
+| `Changed` | At least one change was made. Under `-WhatIf`: would be made. |
+| `Failed` | At least one part of the resource could not be applied. |
+
+**Error policy:** a failure affects only the resource it belongs to. It is shown as a warning, recorded as `Failed`, and the run carries on with the remaining parts and resources. This applies to every kind of failure, including one that stops a helper script altogether (for example a missing drive). At the end the orchestrator prints a summary of every resource and its changes and errors, then exits:
+
+| Exit code | When |
+|---|---|
+| `0` | Every resource is `Unchanged` or `Changed`, or no block targets this machine. |
+| `1` | The configuration file is missing or not valid JSON, or **any** resource `Failed`. |
+
+In the pipeline, exit code 1 fails the *Apply* step. Example summary:
+
+```
+Summary
+Resource  Name          Status    Changes Errors
+--------  ----          ------    ------- ------
+Directory E:\Sites\App1 Changed         2      0
+AppPool   App1Pool      Unchanged       0      0
+Website   App1          Failed          1      1
+
+Directory 'E:\Sites\App1': Changed
+    change: Created folder
+    change: Permissions: grant Modify to IIS AppPool\App1Pool
+Website 'App1': Failed
+    change: Added binding https app1.contoso.com:443
+    error:  Failed to set preloadEnabled on site 'App1'. Check the property name and casing. ...
+
+1 changed, 1 unchanged, 1 failed.
+```
+
+Use `-ResultPath <file>` to also write the results as JSON, for example to keep them as a pipeline artifact or to collect drift reports from a scheduled run.
+
+### 4.3 WhatIf: see what would change
+
+```powershell
+.\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.resolved.json -WhatIf
+```
+
+`-WhatIf` changes nothing. It prints a `What if:` line for each change and lists them all in the summary, as `Changed`. Things to know:
+
+- When a resource does not exist yet (a new folder, pool or site), its creation is listed with one extra line, *"Apply the configured … to the new …"*. Its individual settings cannot be compared before it exists.
+- Under `-WhatIf` the PFX files are still opened, to read their thumbprints and check the passwords, but nothing is imported.
+- The `-ResultPath` report is still written.
+- The time zone, features, ACLs, shares, hosts entries, event sources and certificates all honour `-WhatIf`. `Convert-Tokens.ps1` does not: it is a separate step that writes the resolved file.
 
 ---
 
@@ -170,6 +219,7 @@ Most failures inside a resource, such as a bad IIS property name or a failed sha
    .\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.resolved.json -Verbose
    ```
    To set an app pool identity, also set `$env:WINDSC_SVC_ACCOUNT_PWD` and pass `-SvcAccount 'DOMAIN\svc-app'` (see [8.1](#81-application-pool-service-account)).
+   To preview the changes first, run the same command with `-WhatIf` (see [4.3](#43-whatif-see-what-would-change)).
 7. Delete `MachineConfiguration.resolved.json` and the `Certificates` folder afterwards. They contain secrets.
 
 ---
@@ -248,7 +298,7 @@ Server-wide settings written to the .NET **root `web.config`** (`MACHINE/WEBROOT
 ]
 ```
 
-Keys without `/` are ignored with a warning.
+Keys without `/` are skipped and reported as `Failed`.
 
 ### 6.7 `Directories` — *array of object*
 
@@ -308,7 +358,7 @@ If a share already exists but points to a different folder, the script warns and
    ```json
    "recycling.periodicRestart.schedule": [ { "value": "02:00:00" }, { "value": "15:00:00" } ]
    ```
-4. A key **with** `/` is treated as a configuration path under this pool's `<add>` element. It must start with `system.applicationHost/applicationPools/add`, and it is split at the later of the last `.` or the last `/`. For example, `"system.applicationHost/applicationPools/add.autoStart": true` or `"system.applicationHost/applicationPools/add/processModel.idleTimeout": "00:00:00"`. Other paths are skipped with a warning. Rule 2 is usually simpler.
+4. A key **with** `/` is treated as a configuration path under this pool's `<add>` element. It must start with `system.applicationHost/applicationPools/add`, and it is split at the later of the last `.` or the last `/`. For example, `"system.applicationHost/applicationPools/add.autoStart": true` or `"system.applicationHost/applicationPools/add/processModel.idleTimeout": "00:00:00"`. Other paths are skipped and reported as `Failed`. Rule 2 is usually simpler.
 
 Example:
 
@@ -391,7 +441,7 @@ Common recipes:
 | Property | Type | Description |
 |---|---|---|
 | `HostName` | string | **Required.** |
-| `IpAddress` | string | **Required for `Present`.** Must be a valid IPv4 or IPv6 address. Entries with a missing or invalid address are skipped with a warning. |
+| `IpAddress` | string | **Required for `Present`.** Must be a valid IPv4 or IPv6 address. Entries with a missing or invalid address are skipped and reported as `Failed`. |
 | `Ensure` | string | `Absent` removes the name from every line it appears on. If a line has no names left, the line is removed. |
 
 If the host name already exists with a different IP, the whole line is rewritten with the new IP. Any other names on that line move with it.
@@ -478,18 +528,19 @@ Remove-Item Env:\WINDSC_SVC_ACCOUNT_PWD
 
 The `-SvcAccountPwd` parameter still works and overrides the environment variable. Avoid it, though: a password on the command line is visible to other processes and to command-line auditing.
 
-An app pool is given that identity (`SpecificUser`) only when its `IdentityName` exactly equals `-SvcAccount`. Pools without a matching `IdentityName` keep their current identity, which is `ApplicationPoolIdentity` for new pools. To use several different service accounts, run the orchestrator once per account, or extend the script (see the review document).
+An app pool is given that identity (`SpecificUser`) only when its `IdentityName` exactly equals `-SvcAccount`. Pools without a matching `IdentityName` keep their current identity, which is `ApplicationPoolIdentity` for new pools. The identity is only written when the account, the identity type or the password differs from what the pool has. Writing it recycles the pool, so an unchanged identity no longer recycles the pool on every run. A changed password is detected and applied. To use several different service accounts, run the orchestrator once per account, or extend the script (see the review document).
 
 ### 8.2 Certificate files and passwords
 
 On each run the certificate step expects:
 
-1. A file `.\Certificates\<SecureFile>` relative to the working directory.
+1. A file `Certificates\<SecureFile>` in the folder that contains the scripts. To use another folder, call `Ensure-Certs.ps1` directly with `-CertificateFolder`.
 2. An environment variable whose **name** is the certificate's `PasswordKey` and whose **value** is the PFX password.
 
 Manual example:
 
 ```powershell
+cd C:\WinDSC                    # the folder that contains the scripts
 New-Item .\Certificates -ItemType Directory -Force
 Copy-Item \\fileserver\certs\TheApp_Dev.pfx .\Certificates\
 $env:TheApp_Dev = Read-Host 'PFX password'   # PasswordKey = "TheApp_Dev"
@@ -521,7 +572,7 @@ Remove-Item Env:\TheApp_Dev
 | 2. Download secure files | For each certificate in this machine's block, looks up `SecureFile` in the project's Secure Files library through the REST API (using `System.AccessToken`) and saves it to `Certificates\`. |
 | 3. Replace tokens | Runs `Convert-Tokens.ps1` on the JSON. Values come from pipeline variables mapped to environment variables. |
 | 3. Replace tokens (detail) | Uses `-FailOnMissing`, so a secret that is not mapped stops the deployment instead of being applied as literal `#{…}#` text. |
-| 4. Apply | Runs the orchestrator with `-SvcAccount "$(SvcAccountDomain)\$(SvcAccountName)"`. The password and the certificate passwords are passed through the step's `env:` block, not on the command line. |
+| 4. Apply | Runs the orchestrator with `-SvcAccount "$(SvcAccountDomain)\$(SvcAccountName)"`. The password and the certificate passwords are passed through the step's `env:` block, not on the command line. The step fails if any resource fails (exit code 1). The log ends with the summary. |
 | 5. Clean up | Always deletes `Certificates\` and the token-resolved `MachineConfiguration.json`. |
 
 ### 9.2 Parameters
@@ -531,6 +582,7 @@ Remove-Item Env:\TheApp_Dev
 | `environment` | `Dev` | Selects the variable group and the ADO Environment. |
 | `serverGroup` | `internal` | Selects the variable group and the ADO Environment. |
 | `publishPath` | `$(Build.ArtifactStagingDirectory)/Publish` | Staging folder for the artifact. |
+| `whatIf` | `false` | Plan run: every server reports what would change, and nothing is changed. Read the summary in each server's *Apply* log. |
 
 ### 9.3 One-time setup
 
@@ -559,6 +611,8 @@ Azure DevOps exposes **non-secret** variables to scripts as environment variable
 ### 9.5 Running
 
 Queue the pipeline manually (`trigger: none`), choose `environment` and `serverGroup`, and approve any checks defined on the environment. Each VM in the environment runs the deployment and applies the configuration block whose `TargetMachineNames` matches its own name.
+
+For a configuration change, consider queuing a run with **whatIf** ticked first, reviewing each server's summary, then queuing the real run.
 
 ---
 
@@ -604,7 +658,9 @@ try {
         SubstMachineKeyDecryptionKey = (Get-Secret WinDSC-DecKey -AsPlainText)
     }
     .\Convert-Tokens.ps1 -TargetPath .\MachineConfiguration.resolved.json -Values $values
-    .\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.resolved.json
+    .\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.resolved.json `
+        -ResultPath "C:\ProgramData\WinDSC\Logs\$(Get-Date -f yyyyMMdd-HHmmss).json"
+    if ($LASTEXITCODE -ne 0) { throw "WinDSC reported failed resources (exit code $LASTEXITCODE)." }
 }
 finally {
     Remove-Item .\MachineConfiguration.resolved.json, .\Certificates -Recurse -Force -ErrorAction SilentlyContinue
@@ -648,9 +704,9 @@ The export covers the site, its first-level applications and the app pools they 
 
 ### 12.1 Logging
 
-The scripts write to the console. Use `-Verbose` for per-resource detail, and `Start-Transcript` (or the pipeline log) to keep a record. Check for:
+The scripts write to the console. Use `-Verbose` for per-resource detail, and `Start-Transcript` (or the pipeline log) to keep a record. Start with the **summary** at the end of the output and the exit code (see [4.2](#42-idempotency-results-and-exit-code)). Then check for:
 
-- `WARNING:` lines. Most per-resource failures are warnings, not errors.
+- `WARNING:` lines. Each failure is shown as a warning when it happens, and again in the summary.
 - `Missing Value for Token`. An unresolved token was left in the configuration.
 - `No configuration found for machine`. The server name is not in any `TargetMachineNames`.
 
@@ -658,18 +714,18 @@ The scripts write to the console. Use `-Verbose` for per-resource detail, and `S
 
 | Symptom | Cause / fix |
 |---|---|
-| `The term '.\Ensure-…ps1' is not recognized` | The working directory is not the script folder. `cd` to it first. |
+| `… stopped with an error: …` in the summary | A helper script stopped part-way. The resources it had finished are listed separately. The message names the cause. |
 | `Failed to parse JSON configuration file` | An unescaped `\` or `"` in a value, often introduced by a substituted token. Validate with `Get-Content file -Raw \| ConvertFrom-Json`. |
 | `Failed to set property 'X' … Check property spelling/casing!` | The property does not exist at that path. Check its name in `%windir%\System32\inetsrv\config\schema\IIS_schema.xml`, or with `Get-ItemProperty IIS:\Sites\<site> \| fl *`. |
 | App pool identity not applied | `IdentityName` does not exactly match `-SvcAccount`, or `-SvcAccount` was not passed. |
-| `Certificate file not found` | The PFX is not in `.\Certificates`, or the working directory is wrong. The certificate is skipped and the run continues. |
+| `Certificate file not found` | The PFX is not in the `Certificates` folder next to the scripts. The certificate is reported as `Failed` and the run continues. |
 | `Failed to resolve password variable` | The environment variable named by `PasswordKey` is not set in the process (see [9.4](#94-secret-variables-and-environment-mapping)). |
 | App pool fails to start with a logon failure | Wrong password. If you pass `-SvcAccountPwd` on the command line, `$`, `` ` `` or `"` in it are interpreted by PowerShell. Use `WINDSC_SVC_ACCOUNT_PWD` instead. |
 | Feature installed but not working | A reboot is pending. Check `Get-WindowsFeature` and restart. |
 
 ### 12.3 Testing a configuration safely
 
-There is no `-WhatIf` mode. Test new configurations on a disposable VM or a snapshot first. A good first check is to run against a block that contains only the new resource.
+Run with `-WhatIf` first (see [4.3](#43-whatif-see-what-would-change)), or queue the pipeline with **whatIf** ticked. `-WhatIf` cannot show the individual settings of a resource that does not exist yet, so still test large changes on a disposable VM or a snapshot.
 
 ### 12.4 Running the automated tests
 
@@ -678,11 +734,12 @@ The repository includes automated tests for the **scripts**, not for your config
 | Test file | Covers |
 |---|---|
 | `ScriptAnalyzer.Tests.ps1` | Every script parses. The product scripts pass PSScriptAnalyzer with `PSScriptAnalyzerSettings.psd1`. The sample JSON is valid. |
+| `Apply-DesiredStateConfiguration.Tests.ps1` | The orchestrator end to end, on folders under the test folder: exit codes, summary, `-WhatIf`, `-ResultPath`, running from another folder. |
 | `Convert-Tokens.Tests.ps1` | Token replacement, `-Values` priority, `-FailOnMissing`. |
-| `Ensure-Hosts.Tests.ps1` | Add, update, remove and idempotency, run against a copy of a hosts file. |
-| `Ensure-Directory.Tests.ps1` | Folder create and remove, attributes, NTFS grant and revoke (shares not covered). |
-| `Ensure-Certs.Tests.ps1` | Input validation and private-key file lookup (no certificate is imported). |
-| `Ensure-AppPool.Tests.ps1`, `Ensure-Website.Tests.ps1` | App pool and site logic, with IIS cmdlets mocked. |
+| `Ensure-Hosts.Tests.ps1` | Add, update, remove, idempotency and `-WhatIf`, run against a copy of a hosts file. |
+| `Ensure-Directory.Tests.ps1` | Folder create and remove, attributes, NTFS grant and revoke, results and `-WhatIf` (shares not covered). |
+| `Ensure-Certs.Tests.ps1` | Input validation, private-key file lookup, and a `-WhatIf` run on a throwaway PFX (nothing is imported). |
+| `Ensure-AppPool.Tests.ps1`, `Ensure-Website.Tests.ps1` | App pool and site logic, results and `-WhatIf`, with IIS cmdlets mocked. |
 
 Run them with Windows PowerShell 5.1:
 
@@ -710,7 +767,8 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 - HTTPS certificate binding is not supported: `https` bindings are created without a certificate.
 - Bindings and NTFS rights not in the configuration are never removed. Resources are not fully declarative.
 - Only one service account per run.
-- No `-WhatIf` or drift-report mode, no reboot handling, and no summary or exit code that reflects warnings.
+- No reboot handling: a feature that needs a restart is reported with a warning only.
+- `-WhatIf` cannot show the individual settings of a resource that does not exist yet.
 - Certificates are processed after websites.
 
 ---

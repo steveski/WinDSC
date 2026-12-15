@@ -14,15 +14,21 @@
         "EnabledFeatures": [ "Web-Static-Content" ],
         "DisabledFeatures": [ "DHCP" ]
     }
+
+    Supports -WhatIf. A feature change that needs a restart is reported as a warning.
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param (
     [Parameter(Mandatory = $true)]
     [object]$Config
 )
 
+. (Join-Path $PSScriptRoot 'WinDSC.Common.ps1')
+
 if (-not (Get-Module -Name ServerManager -ListAvailable)) {
-    Write-Warning "ServerManager module is not available. Ensure-Server-Features cannot run. This is expected if not running on Windows Server."
+    $result = New-WinDSCResult -Resource 'Features' -Name 'ServerManager'
+    Add-WinDSCFailure -Result $result -Message "ServerManager module is not available, so Windows features cannot be managed. This is expected if not running on Windows Server."
+    Complete-WinDSCResult -Result $result
     return
 }
 Import-Module ServerManager -ErrorAction SilentlyContinue
@@ -35,34 +41,56 @@ $disabled = if ($Config.DisabledFeatures) { @($Config.DisabledFeatures) } else {
 foreach ($feature in $enabled) {
     if ([string]::IsNullOrWhiteSpace($feature)) { continue }
     
+    $result = New-WinDSCResult -Resource 'Feature' -Name $feature
     try {
         $state = Get-WindowsFeature -Name $feature -ErrorAction Stop
-        if ($state.InstallState -ne "Installed") {
-            Write-Verbose "Enabling Feature: $feature"
-            Install-WindowsFeature -Name $feature -IncludeManagementTools | Out-Null
-            Write-Host "Enabled Feature: $feature" -ForegroundColor Green
+        if (-not $state) {
+            Add-WinDSCFailure -Result $result -Message "Feature '$feature' does not exist."
+        } elseif ($state.InstallState -ne "Installed") {
+            if ($PSCmdlet.ShouldProcess($feature, "Install Windows feature")) {
+                $installResult = Install-WindowsFeature -Name $feature -IncludeManagementTools -ErrorAction Stop
+                if ($installResult -and -not $installResult.Success) {
+                    throw "Install-WindowsFeature did not succeed (exit code $($installResult.ExitCode))."
+                }
+                if ($installResult -and [string]$installResult.RestartNeeded -eq 'Yes') {
+                    Write-Warning "Feature '$feature' needs a restart to finish installing."
+                }
+            }
+            Add-WinDSCChange -Result $result -Description "Installed feature"
         } else {
             Write-Verbose "Feature already enabled: $feature"
         }
     } catch {
-        Write-Warning "Could not process or enable feature '$feature'. It may not exist. Error: $_"
+        Add-WinDSCFailure -Result $result -Message "Could not enable feature '$feature'. Error: $_"
     }
+    Complete-WinDSCResult -Result $result
 }
 
 # Process Disabled Features
 foreach ($feature in $disabled) {
     if ([string]::IsNullOrWhiteSpace($feature)) { continue }
 
+    $result = New-WinDSCResult -Resource 'Feature' -Name $feature
     try {
         $state = Get-WindowsFeature -Name $feature -ErrorAction Stop
-        if ($state.InstallState -eq "Installed") {
-            Write-Verbose "Disabling Feature: $feature"
-            Uninstall-WindowsFeature -Name $feature -Remove | Out-Null
-            Write-Host "Disabled Feature: $feature" -ForegroundColor DarkYellow
+        if (-not $state) {
+            Add-WinDSCFailure -Result $result -Message "Feature '$feature' does not exist."
+        } elseif ($state.InstallState -eq "Installed") {
+            if ($PSCmdlet.ShouldProcess($feature, "Uninstall Windows feature and remove its files")) {
+                $uninstallResult = Uninstall-WindowsFeature -Name $feature -Remove -ErrorAction Stop
+                if ($uninstallResult -and -not $uninstallResult.Success) {
+                    throw "Uninstall-WindowsFeature did not succeed (exit code $($uninstallResult.ExitCode))."
+                }
+                if ($uninstallResult -and [string]$uninstallResult.RestartNeeded -eq 'Yes') {
+                    Write-Warning "Feature '$feature' needs a restart to finish uninstalling."
+                }
+            }
+            Add-WinDSCChange -Result $result -Description "Uninstalled feature"
         } else {
             Write-Verbose "Feature already disabled: $feature"
         }
     } catch {
-         Write-Warning "Could not process or disable feature '$feature'. It may not exist. Error: $_"
+        Add-WinDSCFailure -Result $result -Message "Could not disable feature '$feature'. Error: $_"
     }
+    Complete-WinDSCResult -Result $result
 }

@@ -13,6 +13,12 @@ parameters:
 - name: publishPath
   type: string
   default: '$(Build.ArtifactStagingDirectory)/Publish'
+
+# Plan run: report what would change on each server without changing anything.
+- name: whatIf
+  displayName: 'WhatIf (report changes only, change nothing)'
+  type: boolean
+  default: false
   
 #######################
 variables:
@@ -76,6 +82,7 @@ stages:
           New-Item -ItemType Directory -Path '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/Apply-DesiredStateConfiguration.ps1' -Destination '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/Ensure-*.ps1' -Destination '${{ parameters.publishPath }}' -Force
+          Copy-Item -Path '$(Build.SourcesDirectory)/WinDSC.Common.ps1' -Destination '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/Convert-Tokens.ps1' -Destination '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/MachineConfiguration.json' -Destination '${{ parameters.publishPath }}' -Recurse -Force
   
@@ -198,9 +205,12 @@ stages:
               targetType: 'filePath'
               filePath: '$(workingDirectory)/Apply-DesiredStateConfiguration.ps1'
               workingDirectory: '$(workingDirectory)'
+              # Exit code 1 (any resource failed) fails this step; the summary in the
+              # log lists every change and failure.
               arguments: >
                 -ConfigurationPath "$(workingDirectory)/MachineConfiguration.json"
                 -SvcAccount "$(SvcAccountDomain)\$(SvcAccountName)"
+                -WhatIf:$${{ parameters.whatIf }}
             # Secrets are passed through the environment, never on the command line.
             env:
               WINDSC_SVC_ACCOUNT_PWD: $(SvcAccountPwd)

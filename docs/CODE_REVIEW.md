@@ -34,17 +34,19 @@ Severity: **Critical**: broken or unsafe now · **High**: wrong result or signif
 | B15 | `Ensure-AppPool.ps1:115-121` | ✅ **Fixed.** Configuration-path keys split only at the last `.`, and `[@name='pool']` is attached to the *last* path element. `…/add/processModel.idleTimeout` becomes `processModel[@name='Pool']`, which matches nothing. The site version was fixed in `46752c3`, but this one was not. | Use the same split logic as `Ensure-Website.ps1`, and put the predicate on the `add` element. |
 | B27 | `Ensure-Directory.ps1:47` | ✅ **Fixed.** **(verified)** `Get-Item` without `-Force` cannot see hidden items. Once a folder was set to `Hidden: true`, every later run failed with *Could not find item*, which ended the run. Found while testing the B12 fix. | Use `Get-Item -Force`. |
 | B28 | `Ensure-Hosts.ps1:39` | ✅ **Fixed.** **(verified)** A `Hosts` list with exactly **one** entry was silently ignored. Assigning the `if/else` result unrolled the one-element array into a single `PSCustomObject`, which has no `.Count` in Windows PowerShell 5.1, so `$hostsArray.Count -gt 0` was false. Found by the new Pester tests. | `$hostsArray = @($Config.Hosts …)`. |
+| B29 | `Ensure-Certs.ps1` (PFX load) | ✅ **Fixed.** **(verified)** Every run loaded the PFX with `PersistKeySet` just to read its thumbprint, which wrote a new private key file each time. For a certificate that was already installed, nothing used that key and it was never deleted, so every run left one more orphaned key file in `MachineKeys`/`Crypto\Keys`. Found while adding `-WhatIf`. | First load without `PersistKeySet` (the key is deleted on `Reset()`), and load with `PersistKeySet` only to install. |
+| B30 | `Ensure-AppPool.ps1:151` | ✅ **Fixed.** With no `IdentityName` and no `-SvcAccount`, `$null -eq $null` was true, so every pool was given an **empty** `SpecificUser` identity. Found while adding `-WhatIf`. | Require `-SvcAccount` to be set. |
 
 ### Medium
 
 | # | Location | Issue |
 |---|---|---|
-| B16 | All scripts | Helpers are called as `.\Ensure-*.ps1`, and certificates are read from `.\Certificates`. Running the script from any other folder fails. Use `& (Join-Path $PSScriptRoot 'Ensure-…ps1')`. |
-| B17 | `Apply-DesiredStateConfiguration.ps1` | Exit status does not reflect the result. Per-resource failures are warnings, so the pipeline step is green even when nothing was applied. Some failures end the run (B9–B11, time zone, event log), while near-identical ones only warn. Error handling is inconsistent. |
+| B16 | All scripts | ✅ **Fixed** (with I1). Helpers are called as `.\Ensure-*.ps1`, and certificates are read from `.\Certificates`. Running the script from any other folder fails. Use `& (Join-Path $PSScriptRoot 'Ensure-…ps1')`. |
+| B17 | `Apply-DesiredStateConfiguration.ps1` | ✅ **Fixed** (with I1: one policy, every failure is recorded per resource and the run continues; exit code 1 if anything failed). Exit status does not reflect the result. Per-resource failures are warnings, so the pipeline step is green even when nothing was applied. Some failures end the run (B9–B11, time zone, event log), while near-identical ones only warn. Error handling is inconsistent. |
 | B18 | `Ensure-Website.ps1:189-219` | Binding reconciliation does the comparison work, but removal is not enabled. Readme claims that extra bindings are removed. *Partly addressed:* bindings that are not in the configuration are now reported with `-Verbose`, but still not removed. |
-| B19 | `Ensure-Website.ps1:100, 102` | *Partly fixed:* the function (now `Set-MachineKeyProperty`) logs the site path instead of the undefined `$appName`. Still open: it passes the `IIS:\Sites\…` provider path as `-PSPath` without `-Location`, so the target is ambiguous. `MachineKeys` is undocumented and overlaps with `AdvancedSettings`. |
-| B20 | `Ensure-Directory.ps1:131-142` | `AddAccessRule` + `Set-Acl` run on every apply, so `$aclChanged` is always true. `Set-Acl` also re-writes the owner and can fail with *"The security identifier is not allowed to be the owner"*. Compare the existing rules first, and write with `(Get-Item $path).SetAccessControl($acl)` only when something actually changed. |
-| B21 | `Ensure-AppPool.ps1:137-141` | The identity and password are rewritten on **every** run, even when nothing changed. A configuration change to `processModel` can recycle the pool. Only one service account is supported per run. |
+| B19 | `Ensure-Website.ps1:100, 102` | ✅ **Fixed**, except documentation. Machine keys are now written with `-PSPath IIS:\ -Location <site or site/app>`, like `AdvancedSettings`, and their values are never shown. Still open: `MachineKeys` is undocumented and overlaps with `AdvancedSettings`. |
+| B20 | `Ensure-Directory.ps1:131-142` | ✅ **Fixed** (with I1). `AddAccessRule` + `Set-Acl` run on every apply, so `$aclChanged` is always true. `Set-Acl` also re-writes the owner and can fail with *"The security identifier is not allowed to be the owner"*. Compare the existing rules first, and write with `(Get-Item $path).SetAccessControl($acl)` only when something actually changed. |
+| B21 | `Ensure-AppPool.ps1:137-141` | ✅ **Fixed**, except the single account (see I3). The identity and password are rewritten on **every** run, even when nothing changed. A configuration change to `processModel` can recycle the pool. Only one service account is supported per run. |
 | B22 | `Ensure-Website.ps1:56` | Global settings are written to `MACHINE/WEBROOT`, which is the root `web.config` for the **bitness of the running PowerShell** only (Framework64). Pools with `enable32BitAppOnWin64` read `Framework\v4.0.30319\Config\web.config` and do not get the machine key. |
 | B23 | `Convert-Tokens.ps1:84` | Values are inserted without JSON escaping, so a `\` or `"` in a secret corrupts the JSON. Values are written back as UTF-8 with a BOM, which is fine for `ConvertFrom-Json` but surprises other tools. |
 | B24 | Pipeline `:45` and `:50` | The artifact is published only on `main`, but Deploy always runs, so a run from any other branch fails at download. `DownloadPipelineArtifact` with `buildType: specific` + empty `definition` is fragile. For the same run, use `buildType: 'current'` (deployment jobs also auto-download). Check `PublishPipelineArtifact@2`: the published task version is `@1`. |
@@ -54,8 +56,8 @@ Severity: **Critical**: broken or unsafe now · **High**: wrong result or signif
 ### Low
 
 - `Readme.md` and the orchestrator's help text name the old `Apply-IISConfiguration.ps1`. `Ensure-AppPool.ps1` refers to a `AdvancancedSettings` typo that is not handled. The variable name `buildDefinitionNmaeToDeploy` is misspelled.
-- `Ensure-Certs.ps1` has no comment-based help. (The missing `finally` and the commented-out dead code were fixed with B10.)
-- `Ensure-Server-Features.ps1` does not report or handle `RestartNeeded`.
+- ~~`Ensure-Certs.ps1` has no comment-based help.~~ Added with I1. (The missing `finally` and the commented-out dead code were fixed with B10.)
+- `Ensure-Server-Features.ps1` does not handle `RestartNeeded`. *It now warns when a restart is needed (I1); see I7 for reboot handling.*
 - `IIS:\…` paths use `-Path`, not `-LiteralPath`, so site or pool names containing `[` `]` break.
 - `.gitignore` is the Visual Studio template. It does not exclude `*.pfx`, `Certificates/` or `*.resolved.json`.
 - `EventId` and `Level` in the event log configuration are accepted and ignored.
@@ -76,7 +78,7 @@ Severity: **Critical**: broken or unsafe now · **High**: wrong result or signif
 | V6 | Medium | Pipeline `:92-124` | Secure files are fetched through the REST API with `System.AccessToken`. This bypasses the secure file **pipeline authorisation** that `DownloadSecureFile@1` enforces, so any pipeline running as the project build identity can read any PFX the identity can see. | Use `DownloadSecureFile@1`, one task per certificate (you can generate them with a template `each` loop over a parameter). |
 | V7 | Medium | `Ensure-Directory.ps1:176` | `New-SmbShare` without `-FullAccess/-ChangeAccess/-ReadAccess` grants **Everyone: Read**. Configured permissions are only *added* to that. | Create shares with explicit access, and revoke `Everyone` unless it is listed. |
 | V8 | Medium | `Ensure-Directory.ps1:30-34` | `Ensure: Absent` runs `Remove-Item -Recurse -Force` on any path, including a token that resolved badly or a typo such as `C:\` or `C:\Windows`. | Refuse drive roots and system folders, require an extra `"Force": true`, or move the folder to a quarantine location. |
-| V9 | Medium | Model-wide | Whoever can change the JSON (or a variable group) gets **administrator code execution on every target**, through IIS properties, ACLs, hosts entries and feature removal. There are no `-WhatIf`, no approvals in the YAML and no schema validation. | Branch protection plus required reviewers on the config. ADO *Environment* approvals and checks. JSON Schema validation in the build stage. A plan/what-if mode (I1). |
+| V9 | Medium | Model-wide | Whoever can change the JSON (or a variable group) gets **administrator code execution on every target**, through IIS properties, ACLs, hosts entries and feature removal. There are no `-WhatIf`, no approvals in the YAML and no schema validation. | Branch protection plus required reviewers on the config. ADO *Environment* approvals and checks. JSON Schema validation in the build stage. A plan/what-if mode (I1). *Partly addressed: `-WhatIf` and the pipeline's `whatIf` parameter now exist (I1), so a change can be previewed before it is applied.* |
 | V10 | Low | `Export-IISConfiguration.ps1` | Exports every attribute, which can include decrypted `processModel.password` and virtual-directory credentials, and writes them to the console and a plain file. | Remove attributes named `password` and mark the output as sensitive. |
 | V11 | Low | `Ensure-Hosts.ps1` | Hosts entries are written without validating IP or host name, and the file is not backed up. A bad value can redirect traffic. | Validate with `[ipaddress]::TryParse` and a host name regex, and keep a `hosts.bak`. |
 | V12 | Low | `Ensure-Server-Features.ps1:60` | `Uninstall-WindowsFeature -Remove` deletes the payload, which turns a reversible configuration choice into a permanent one. | Make `-Remove` opt-in. |
@@ -88,10 +90,14 @@ Severity: **Critical**: broken or unsafe now · **High**: wrong result or signif
 Ordered by value for effort.
 
 ### I1. Plan / WhatIf mode and a result summary
-Add `[CmdletBinding(SupportsShouldProcess)]` to every script and wrap each change in `$PSCmdlet.ShouldProcess()`. Count *changed / unchanged / failed* for each resource, print a summary table, and `exit 1` if anything failed. This gives a safe "plan" (`-WhatIf`), a meaningful pipeline status, and drift reporting from scheduled runs.
+✅ **Done.** Every script supports `-WhatIf` (the orchestrator passes it on) and reports one result per resource (`Unchanged`/`Changed`/`Failed`) through `WinDSC.Common.ps1`. The orchestrator prints a summary, can write it as JSON (`-ResultPath`), and exits 1 if anything failed. Properties are compared before they are set, so a second run reports `Unchanged`. The pipeline has a `whatIf` parameter. This also fixed B16, B17, B20, B21 and most of B19, and turned up B29 and B30.
+
+Original proposal: add `[CmdletBinding(SupportsShouldProcess)]` to every script and wrap each change in `$PSCmdlet.ShouldProcess()`. Count *changed / unchanged / failed* for each resource, print a summary table, and `exit 1` if anything failed. This gives a safe "plan" (`-WhatIf`), a meaningful pipeline status, and drift reporting from scheduled runs.
 
 ### I2. Turn the scripts into a module with a resource interface
 Combine the `Ensure-*.ps1` files into a `WinDSC` module where each resource has `Test-` and `Set-` functions. This removes four copies of `Convert-ToHashtable` and three copies of the advanced-settings loop in `Ensure-Website.ps1`. It also gives one shared implementation of the configuration-path key split (which would have prevented B15), path handling based on `$PSScriptRoot` (B16), and one error-handling policy (B17).
+
+*Partly done with I1:* `WinDSC.Common.ps1` now holds the single copy of `Convert-ToHashtable`, the configuration-path split, compare-then-set for IIS properties, and the result/error policy. The site and application advanced-settings loops share one function. A module with `Test-`/`Set-` pairs is still the end goal.
 
 ### I3. Proper secrets handling
 - Remove `-SvcAccount`/`-SvcAccountPwd`. Make `IdentityName` + `PasswordKey` a **per-pool** setting resolved from the environment or the PowerShell **SecretManagement** module. This supports more than one service account and keeps secrets off the command line.
@@ -131,7 +137,7 @@ Collect `RestartNeeded` from feature changes, report it, and optionally reboot (
 Allow matching by wildcard or regex (`WEB*`), by ADO environment tag, or by a `Roles` property with a separate `Machines → Roles` map. Lists of individual names grow hard to maintain once you have more than a few servers.
 
 ### I11. Observability
-Use `Start-Transcript` to a fixed folder (`C:\ProgramData\WinDSC\Logs`), write a summary event to the Windows Event Log (the event log support already exists), and optionally write a JSON run report as a pipeline artifact.
+Use `Start-Transcript` to a fixed folder (`C:\ProgramData\WinDSC\Logs`), write a summary event to the Windows Event Log (the event log support already exists), and optionally write a JSON run report as a pipeline artifact. *The JSON report exists now (`-ResultPath`, I1); publishing it as an artifact, the transcript and the event-log entry are still to do.*
 
 ### I12. Documentation and repository hygiene
 Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add a `CHANGELOG`, version tags and a LICENSE. Replace the Visual Studio `.gitignore` with a PowerShell-specific one that excludes certificates and resolved configuration files.
@@ -144,4 +150,4 @@ Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add
 2. ~~**B2–B6, B13, V2, V3**~~ — done.
 3. ~~**B7–B12, B14, B15** (and B27)~~ — done.
 4. ~~**I8 (ScriptAnalyzer + Pester)**~~ — done (integration tests still to do).
-5. **I1, I3, I4, I5** — feature work.
+5. ~~**I1**~~ — done (with B16, B17, B19–B21, B29, B30). Next: **I3, I4, I5** — feature work.

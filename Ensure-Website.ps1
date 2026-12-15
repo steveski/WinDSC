@@ -1,125 +1,144 @@
 <#
 .SYNOPSIS
     Ensures an IIS Website and its Web Applications exist with specified settings.
+    Supports -WhatIf.
 
 .PARAMETER Config
-    A hashtable or custom object containing the Website configuration.
+    A hashtable or custom object containing the Website configuration, or a hashtable
+    with only IISServerAdvancedSettings for the server-wide settings.
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param (
     [Parameter(Mandatory = $true)]
     [object]$Config
 )
 
+. (Join-Path $PSScriptRoot 'WinDSC.Common.ps1')
 Import-Module WebAdministration -ErrorAction SilentlyContinue
 
-# Helper to deeply resolve JSON PSCustomObjects to Hashtables
-function Convert-ToHashtable {
-    param([Parameter(Mandatory=$true)] [AllowNull()] $Obj)
-    if ($null -eq $Obj) { return $null }
-    if ($Obj -is [array]) {
-        $arr = @()
-        foreach ($item in $Obj) { $arr += Convert-ToHashtable -Obj $item }
-        return $arr
-    } elseif ($Obj -is [System.Management.Automation.PSCustomObject]) {
-        $hash = @{}
-        foreach ($prop in $Obj.PSObject.Properties) {
-            $hash[$prop.Name] = Convert-ToHashtable -Obj $prop.Value
+# Applies a site's or application's AdvancedSettings. A name containing '/' is a
+# configuration path (filter + '.' + attribute), set for $ConfigLocation; any other
+# name is a property of the IIS item at $ItemPath.
+function Invoke-AdvancedSettingList {
+    param (
+        [object]$Result,
+        [object]$Settings,
+        [string]$ItemPath,
+        [string]$ConfigLocation,
+        [string]$Label
+    )
+
+    foreach ($adv in @($Settings)) {
+        if (-not $adv) { continue }
+
+        foreach ($property in $adv.PSObject.Properties) {
+            $propName = $property.Name
+            $propValue = Convert-ToHashtable -Obj $property.Value
+
+            if ([string]::IsNullOrWhiteSpace($propName)) { continue }
+
+            # Auto-correct PascalCase to camelCase for the IIS provider
+            if ($propName[0] -cmatch '[A-Z]') {
+                $propName = [char]::ToLower($propName[0]) + $propName.Substring(1)
+            }
+
+            # Some common "website" properties actually live under virtualDirectoryDefaults or applicationDefaults
+            if ($propName -match "^physicalPathCredential") {
+                $propName = "virtualDirectoryDefaults.$propName"
+            } elseif ($propName -match "^preloadEnabled") {
+                $propName = "applicationDefaults.$propName"
+            }
+
+            if ($propName -match "/") {
+                # An explicit configuration path (like system.webServer/security/authentication/...)
+                $parts = Split-WinDSCConfigurationPath -Path $propName
+                if (-not $parts) {
+                    Add-WinDSCFailure -Result $Result -Message "Configuration path '$propName' on $Label needs a '.' before the property name."
+                    continue
+                }
+                $location = @{ PSPath = "IIS:\"; Location = $ConfigLocation; Filter = $parts.Filter; Name = $parts.Name }
+            } else {
+                $location = @{ Path = $ItemPath; Name = $propName }
+            }
+
+            Set-WinDSCIISProperty -Result $Result -Location $location -Value $propValue -Description "$propName on $Label"
         }
-        return $hash
     }
-    return $Obj
 }
 
-# Apply Global Server Advanced Settings if present
+# Applies MachineKeys entries ({ Section, Property, Value }) for a site or application.
+# The values are secrets, so they are never shown.
+function Invoke-MachineKeyList {
+    param (
+        [object]$Result,
+        [object]$MachineKeyConfig,
+        [string]$ConfigLocation
+    )
+
+    foreach ($entry in @($MachineKeyConfig)) {
+        if (-not ($entry.Section -and $entry.Property)) { continue }
+
+        # -Location writes to the web.config of the site or application. Passing the
+        # IIS:\Sites\... path as -PSPath instead (as before) left the target ambiguous.
+        $location = @{ PSPath = "IIS:\"; Location = $ConfigLocation; Filter = $entry.Section; Name = $entry.Property }
+        Set-WinDSCIISProperty -Result $Result -Location $location -Value $entry.Value -Description "machine key $($entry.Property) on '$ConfigLocation'" -Secret
+    }
+}
+
+# Server-wide settings (IISServerAdvancedSettings)
 if ($Config.IISServerAdvancedSettings) {
     Write-Verbose "Applying IIS Server Advanced Settings"
-    $advList = if ($Config.IISServerAdvancedSettings -is [array]) { $Config.IISServerAdvancedSettings } else { @($Config.IISServerAdvancedSettings) }
+    $result = New-WinDSCResult -Resource 'IISServer' -Name 'MACHINE/WEBROOT'
 
-    foreach ($adv in $advList) {
-        if ($adv) {
-            foreach ($property in $adv.PSObject.Properties) {
-                $propName = $property.Name
-                $propValue = Convert-ToHashtable -Obj $property.Value
-                
-                if (-not [string]::IsNullOrWhiteSpace($propName)) {
-                    if ($propName -match "/") {
-                        $lastDotIndex = $propName.LastIndexOf('.')
-                        $lastSlashIndex = $propName.LastIndexOf('/')
-                        $splitIndex = [Math]::Max($lastDotIndex, $lastSlashIndex)
-                        if ($splitIndex -gt -1) {
-                            $filter = $propName.Substring(0, $splitIndex)
-                            $name = $propName.Substring($splitIndex + 1)
-                            
-                            Write-Verbose "Setting Global WebConfiguration property '$name' in filter '$filter'"
-                            try {
-                                Set-WebConfigurationProperty -PSPath "MACHINE/WEBROOT" -Filter $filter -Name $name -Value $propValue -ErrorAction Stop
-                                Write-Host "Set global $propName successfully" -ForegroundColor Green
-                            } catch {
-                                Write-Warning "Failed to set global property '$propName'. Error: $_"
-                            }
-                        } else {
-                            Write-Warning "Global WebConfiguration property '$propName' must contain a dot separator."
-                        }
-                    } else {
-                        Write-Warning "Global properties without a path ('/') are not supported yet: $propName"
-                    }
-                }
+    foreach ($adv in @($Config.IISServerAdvancedSettings)) {
+        if (-not $adv) { continue }
+
+        foreach ($property in $adv.PSObject.Properties) {
+            $propName = $property.Name
+            $propValue = Convert-ToHashtable -Obj $property.Value
+
+            if ([string]::IsNullOrWhiteSpace($propName)) { continue }
+
+            if ($propName -notmatch "/") {
+                Add-WinDSCFailure -Result $result -Message "Server-wide setting '$propName' must be a configuration path containing '/'."
+                continue
             }
+
+            $parts = Split-WinDSCConfigurationPath -Path $propName
+            if (-not $parts) {
+                Add-WinDSCFailure -Result $result -Message "Server-wide setting '$propName' needs a '.' before the property name."
+                continue
+            }
+
+            $location = @{ PSPath = "MACHINE/WEBROOT"; Filter = $parts.Filter; Name = $parts.Name }
+            Set-WinDSCIISProperty -Result $result -Location $location -Value $propValue -Description "server setting $propName"
         }
     }
+
+    Complete-WinDSCResult -Result $result
     return # Exit early since this was just a global settings call
 }
 
 $siteName = $Config.SiteName
+$sitePath = "IIS:\Sites\$siteName"
 Write-Verbose "Ensuring Website: $siteName"
 
-
-function Set-MachineKeyProperty {
-    param (
-        [string]$SitePath,
-        [object]$MachineKeyConfig
-    )
-
-    foreach ($entry in $MachineKeyConfig) {
-        if ($entry.Section -and $entry.Property) {
-            $filter = $entry.Section
-            $name = $entry.Property
-            $propValue = $entry.Value
-
-            Write-Verbose "Setting MachineKey property '$name' in section '$filter' for '$SitePath'"
-            try {
-                # Note: MachineKey settings usually need to be applied at the site/app level 
-                # using the -Location parameter to update the web.config
-                Set-WebConfigurationProperty -PSPath "$SitePath" `
-                    -Filter $filter `
-                    -Name $name `
-                    -Value $propValue `
-                    -ErrorAction Stop
-
-                Write-Host "Set MachineKey $name on $SitePath successfully" -ForegroundColor Green
-            } catch {
-                Write-Warning "Failed to set MachineKey '$name' on '$SitePath'. Error: $_"
-            }
-        }
-    }
-
-}
-
+$result = New-WinDSCResult -Resource 'Website' -Name $siteName
 
 # 1. Ensure Website Exists
 $ensureSite = if ($Config.Ensure) { $Config.Ensure } else { "Present" }
 if ($ensureSite -eq "Absent") {
-    if (Test-Path "IIS:\Sites\$siteName") {
-        Write-Verbose "Removing Website: $siteName"
-        Remove-Website -Name $siteName
+    if (Test-Path $sitePath) {
+        if ($PSCmdlet.ShouldProcess($siteName, "Remove website")) {
+            Remove-Website -Name $siteName
+        }
+        Add-WinDSCChange -Result $result -Description "Removed website"
     }
+    Complete-WinDSCResult -Result $result
     return
 }
 
-if (-not (Test-Path "IIS:\Sites\$siteName")) {
-    Write-Verbose "Website does not exist. Creating: $siteName"
-    
+if (-not (Test-Path $sitePath)) {
     # Needs at least one binding to create. Use the first one from config.
     $firstBinding = $Config.Bindings[0]
     $port = if ($firstBinding.Port) { $firstBinding.Port } else { 80 }
@@ -128,47 +147,67 @@ if (-not (Test-Path "IIS:\Sites\$siteName")) {
     # represents "no host header", so the created binding is recognised there.
     $hostHeader = if ($firstBinding.HostHeader) { $firstBinding.HostHeader } else { "" }
 
-    # Ensure content path directory exists first (though Ensure-Directory should have run, duplication for safety)
-    if (-not (Test-Path $Config.ContentPath)) { New-Item -Path $Config.ContentPath -ItemType Directory -Force | Out-Null }
+    if ($PSCmdlet.ShouldProcess($siteName, "Create website")) {
+        Write-Verbose "Website does not exist. Creating: $siteName"
 
-    # New-Website only knows http and https (-Ssl). Without -Ssl it always creates an
-    # http binding, so an https first binding used to become http on port 443.
-    $newSiteParams = @{
-        Name            = $siteName
-        Port            = $port
-        IPAddress       = "*"
-        HostHeader      = $hostHeader
-        PhysicalPath    = $Config.ContentPath
-        ApplicationPool = $Config.AppPool
-        Force           = $true
+        # Ensure content path directory exists first (though Ensure-Directory should have run, duplication for safety)
+        if (-not (Test-Path $Config.ContentPath)) { New-Item -Path $Config.ContentPath -ItemType Directory -Force | Out-Null }
+
+        # New-Website only knows http and https (-Ssl). Without -Ssl it always creates an
+        # http binding, so an https first binding used to become http on port 443.
+        $newSiteParams = @{
+            Name            = $siteName
+            Port            = $port
+            IPAddress       = "*"
+            HostHeader      = $hostHeader
+            PhysicalPath    = $Config.ContentPath
+            ApplicationPool = $Config.AppPool
+            Force           = $true
+        }
+        if ($protocol -eq "https") { $newSiteParams.Ssl = $true }
+
+        New-Website @newSiteParams | Out-Null
+
+        if ($protocol -notin @("http", "https")) {
+            # e.g. net.tcp or ftp: New-Website created a placeholder http binding. Remove it;
+            # the bindings step below adds the configured bindings with the right protocol.
+            Write-Verbose "Removing placeholder http binding created for non-http first binding ($protocol)"
+            Get-WebBinding -Name $siteName | Remove-WebBinding
+        }
     }
-    if ($protocol -eq "https") { $newSiteParams.Ssl = $true }
+    Add-WinDSCChange -Result $result -Description "Created website"
 
-    New-Website @newSiteParams | Out-Null
-
-    if ($protocol -notin @("http", "https")) {
-        # e.g. net.tcp or ftp: New-Website created a placeholder http binding. Remove it;
-        # the bindings step below adds the configured bindings with the right protocol.
-        Write-Verbose "Removing placeholder http binding created for non-http first binding ($protocol)"
-        Get-WebBinding -Name $siteName | Remove-WebBinding
+    if (-not (Test-Path $sitePath)) {
+        # Only under -WhatIf: the site was not created, so its settings cannot be compared.
+        Add-WinDSCChange -Result $result -Description "Apply the configured bindings, settings and applications to the new website"
+        Complete-WinDSCResult -Result $result
+        return
     }
 } else {
+    $site = Get-Item $sitePath
+
     # Update Physical Path if changed
-    $site = Get-Item "IIS:\Sites\$siteName"
     if ($site.physicalPath -ne $Config.ContentPath) {
-        Set-ItemProperty "IIS:\Sites\$siteName" -Name physicalPath -Value $Config.ContentPath
-        Write-Verbose "Updated PhysicalPath for $siteName"
+        $description = "Set physicalPath from '$($site.physicalPath)' to '$($Config.ContentPath)'"
+        if ($PSCmdlet.ShouldProcess($siteName, $description)) {
+            Set-ItemProperty $sitePath -Name physicalPath -Value $Config.ContentPath
+        }
+        Add-WinDSCChange -Result $result -Description $description
     }
-    
+
     # Update AppPool if changed
     if ($site.applicationPool -ne $Config.AppPool) {
-        Set-ItemProperty "IIS:\Sites\$siteName" -Name applicationPool -Value $Config.AppPool
-        Write-Verbose "Updated AppPool for $siteName"
+        $description = "Set applicationPool from '$($site.applicationPool)' to '$($Config.AppPool)'"
+        if ($PSCmdlet.ShouldProcess($siteName, $description)) {
+            Set-ItemProperty $sitePath -Name applicationPool -Value $Config.AppPool
+        }
+        Add-WinDSCChange -Result $result -Description $description
     }
 }
 
 # 2. Ensure Bindings
-# Strategy: Add missing bindings and remove extra bindings not in config
+# Missing bindings are added. Bindings that are not in the configuration are reported
+# with -Verbose but not removed (see docs/CODE_REVIEW.md B18 / I5).
 $existingBindings = Get-WebBinding -Name $siteName
 
 # Keep track of which bindings should exist based on config
@@ -188,55 +227,42 @@ foreach ($binding in $Config.Bindings) {
     }
 
     if (-not $hostHeader) { $hostHeader = "" }
-    
+
     # Store a normalized form to compare later
-    $bindingInfo = "$protocol`:$port`:$hostHeader"
-    $desiredBindings += $bindingInfo
+    $desiredBindings += "$protocol`:$port`:$hostHeader"
 
     # Check if binding exists
     if ($protocol -and $port) {
         $exists = Get-WebBinding -Name $siteName -Protocol $protocol -Port $port -HostHeader $hostHeader
         if (-not $exists) {
-            Write-Verbose ("Adding Binding: {0} {1}:{2}" -f $protocol, $hostHeader, $port)
-            if ([string]::IsNullOrWhiteSpace($hostHeader)) {
-                New-WebBinding -Name $siteName -Protocol $protocol -Port $port -IPAddress "*"
-            } else {
-                New-WebBinding -Name $siteName -Protocol $protocol -Port $port -HostHeader $hostHeader -IPAddress "*"
+            $description = "Added binding {0} {1}:{2}" -f $protocol, $hostHeader, $port
+            if ($PSCmdlet.ShouldProcess($siteName, $description)) {
+                if ([string]::IsNullOrWhiteSpace($hostHeader)) {
+                    New-WebBinding -Name $siteName -Protocol $protocol -Port $port -IPAddress "*"
+                } else {
+                    New-WebBinding -Name $siteName -Protocol $protocol -Port $port -HostHeader $hostHeader -IPAddress "*"
+                }
             }
+            Add-WinDSCChange -Result $result -Description $description
         }
     }
 }
 
-# Now evaluate existing bindings to see if any should be removed
-if ($existingBindings) {
-    foreach ($exBind in $existingBindings) {
-        # IIS module returns bindings with bindingInformation like "IP:Port:HostHeader"
-        # Since IP might be * (or blank in IIS Manager which is * anyway), parse it out.
-        $exBindInfoParts = $exBind.bindingInformation -split ":"
-        $exPort = $exBindInfoParts[1]
-        $exHostHeader = $exBindInfoParts[2]
-        $exProtocol = $exBind.protocol
+foreach ($exBind in @($existingBindings)) {
+    if (-not $exBind) { continue }
 
-        if (-not $exHostHeader) { $exHostHeader = "" }
-        if (-not $exPort) { $exPort = 80 } # Fallback port
+    # IIS module returns bindings with bindingInformation like "IP:Port:HostHeader"
+    $exBindInfoParts = $exBind.bindingInformation -split ":"
+    $exPort = $exBindInfoParts[1]
+    $exHostHeader = $exBindInfoParts[2]
+    $exProtocol = $exBind.protocol
 
-        $exBindingKey = "$exProtocol`:$exPort`:$exHostHeader"
+    if (-not $exHostHeader) { $exHostHeader = "" }
+    if (-not $exPort) { $exPort = 80 } # Fallback port
 
-        # Check if the existing binding was in our desired list
-        $found = $false
-        foreach ($des in $desiredBindings) {
-            # Simple case-insensitive match
-            if ($des -eq $exBindingKey) {
-                $found = $true
-                break
-            }
-        }
-
-        # Bindings that are not in the configuration are reported but NOT removed
-        # (removal is not enabled; see docs/CODE_REVIEW.md B18 / I5).
-        if (-not $found) {
-            Write-Verbose ("Binding {0} {1}:{2} on '{3}' is not in the configuration; leaving it in place." -f $exProtocol, $exHostHeader, $exPort, $siteName)
-        }
+    # -contains is case-insensitive, like IIS host names
+    if ($desiredBindings -notcontains "$exProtocol`:$exPort`:$exHostHeader") {
+        Write-Verbose ("Binding {0} {1}:{2} on '{3}' is not in the configuration; leaving it in place." -f $exProtocol, $exHostHeader, $exPort, $siteName)
     }
 }
 
@@ -244,181 +270,92 @@ if ($existingBindings) {
 if ($Config.FailedRequestTracing) {
     $frt = $Config.FailedRequestTracing
     Write-Verbose "Configuring Failed Request Tracing for Site '$siteName'"
-    try {
-        if ($null -ne $frt.Enabled) {
-            Set-ItemProperty "IIS:\Sites\$siteName" -Name "traceFailedRequestsLogging.enabled" -Value $frt.Enabled -ErrorAction Stop
-            Write-Host "Set traceFailedRequestsLogging.enabled on $siteName to $($frt.Enabled)" -ForegroundColor Green
-        }
-        if ($frt.LogDirectory) {
-            Set-ItemProperty "IIS:\Sites\$siteName" -Name "traceFailedRequestsLogging.directory" -Value $frt.LogDirectory -ErrorAction Stop
-            Write-Host "Set traceFailedRequestsLogging.directory on $siteName successfully" -ForegroundColor Green
-        }
-        if ($null -ne $frt.MaxTraceFiles) {
-            Set-ItemProperty "IIS:\Sites\$siteName" -Name "traceFailedRequestsLogging.maxLogFiles" -Value $frt.MaxTraceFiles -ErrorAction Stop
-            Write-Host "Set traceFailedRequestsLogging.maxLogFiles on $siteName to $($frt.MaxTraceFiles)" -ForegroundColor Green
-        }
-    } catch {
-        Write-Warning "Failed to configure Failed Request Tracing on Site '$siteName'. Check properties! Error: $_"
+    $frtSettings = [ordered]@{
+        'traceFailedRequestsLogging.enabled'     = $frt.Enabled
+        'traceFailedRequestsLogging.directory'   = $frt.LogDirectory
+        'traceFailedRequestsLogging.maxLogFiles' = $frt.MaxTraceFiles
+    }
+    foreach ($name in $frtSettings.Keys) {
+        $value = $frtSettings[$name]
+        if ($null -eq $value -or ($value -is [string] -and $value -eq '')) { continue }
+        Set-WinDSCIISProperty -Result $result -Location @{ Path = $sitePath; Name = $name } -Value $value -Description "$name on site '$siteName'"
     }
 }
 
 # 4 Advanced Settings
 if ($Config.AdvancedSettings) {
-    # JSON might have AdvancedSettings as an array of objects or a single object.
-    $advList = if ($Config.AdvancedSettings -is [array]) { $Config.AdvancedSettings } else { @($Config.AdvancedSettings) }
-
-    foreach ($adv in $advList) {
-        if ($adv) {
-            foreach ($property in $adv.PSObject.Properties) {
-                $propName = $property.Name
-                $propValue = Convert-ToHashtable -Obj $property.Value
-                
-                if (-not [string]::IsNullOrWhiteSpace($propName)) {
-                    
-                    # Auto-correct PascalCase to camelCase for the IIS provider
-                    if ($propName[0] -cmatch '[A-Z]') {
-                        $propName = [char]::ToLower($propName[0]) + $propName.Substring(1)
-                    }
-
-                    # Some common "website" properties actually live under virtualDirectoryDefaults or applicationDefaults
-                    if ($propName -match "^physicalPathCredential") {
-                        $propName = "virtualDirectoryDefaults.$propName"
-                    } elseif ($propName -match "^preloadEnabled") {
-                        $propName = "applicationDefaults.$propName"
-                    }
-
-                    Write-Verbose "Dynamically setting advanced property '$propName' on Site '$siteName'"
-                    try {
-                        if ($propName -match "/") {
-                            # It's an explicit WebConfiguration path (like system.webServer/security/authentication/...)
-                            $lastDotIndex = $propName.LastIndexOf('.')
-                            $lastSlashIndex = $propName.LastIndexOf('/')
-                            $splitIndex = [Math]::Max($lastDotIndex, $lastSlashIndex)
-                            if ($splitIndex -gt -1) {
-                                $filter = $propName.Substring(0, $splitIndex)
-                                $name = $propName.Substring($splitIndex + 1)
-                                Set-WebConfigurationProperty -PSPath "IIS:\" -Location $siteName -Filter $filter -Name $name -Value $propValue -ErrorAction Stop
-                            } else {
-                                Write-Warning "WebConfiguration property '$propName' must contain a dot separator for the property name."
-                            }
-                        } else {
-                            # It's a standard IIS Site item property
-                            Set-ItemProperty "IIS:\Sites\$siteName" -Name $propName -Value $propValue -ErrorAction Stop
-                        }
-                        Write-Host "Set $propName on $siteName successfully" -ForegroundColor Green
-                    } catch {
-                        Write-Warning "Failed to set property '$propName' on Site '$siteName'. Check property spelling/casing! Error: $_"
-                    }
-                }
-            }
-        }
-    }
+    Invoke-AdvancedSettingList -Result $result -Settings $Config.AdvancedSettings -ItemPath $sitePath -ConfigLocation $siteName -Label "site '$siteName'"
 }
 
 # 5 Machine Keys
 if ($Config.MachineKeys) {
-    # Ensure it's treated as a list/array
-    $machineKeyList = if ($Config.MachineKeys -is [array]) { $Config.MachineKeys } else { @($Config.MachineKeys) }
-
-    Set-MachineKeyProperty -SitePath "IIS:\Sites\$siteName" -MachineKeyConfig $machineKeyList
-
+    Invoke-MachineKeyList -Result $result -MachineKeyConfig $Config.MachineKeys -ConfigLocation $siteName
 }
 
 # 6. Web Applications
-if ($Config.WebApps) {
-    foreach ($appConfig in $Config.WebApps) {
-        $appName = $appConfig.Name
-        $appPath = "/$appName" # IIS Path format
-        $fullPath = "IIS:\Sites\$siteName$appPath"
-        $ensureApp = if ($appConfig.Ensure) { $appConfig.Ensure } else { "Present" }
-        
-        Write-Verbose "Ensuring WebApp: $appName on $siteName"
+foreach ($appConfig in @($Config.WebApps)) {
+    if (-not $appConfig) { continue }
 
-        if ($ensureApp -eq "Absent") {
-            if (Test-Path $fullPath) {
-                Write-Verbose "Removing WebApp $appName"
+    $appName = $appConfig.Name
+    $appPath = "/$appName" # IIS Path format
+    $fullPath = "IIS:\Sites\$siteName$appPath"
+    $ensureApp = if ($appConfig.Ensure) { $appConfig.Ensure } else { "Present" }
+
+    Write-Verbose "Ensuring WebApp: $appName on $siteName"
+
+    if ($ensureApp -eq "Absent") {
+        if (Test-Path $fullPath) {
+            if ($PSCmdlet.ShouldProcess("$siteName/$appName", "Remove web application")) {
                 Remove-WebApplication -Name $appName -Site $siteName
+            }
+            Add-WinDSCChange -Result $result -Description "Removed application $appName"
+        }
+        continue
+    }
+
+    if (-not (Test-Path $fullPath)) {
+        if ($PSCmdlet.ShouldProcess("$siteName/$appName", "Create web application")) {
+            Write-Verbose "Creating WebApp $appName"
+            if (-not (Test-Path $appConfig.ContentPath)) { New-Item -Path $appConfig.ContentPath -ItemType Directory -Force | Out-Null }
+            New-WebApplication -Name $appName -Site $siteName -PhysicalPath $appConfig.ContentPath -ApplicationPool $appConfig.AppPool | Out-Null
+        }
+        Add-WinDSCChange -Result $result -Description "Created application $appName"
+
+        if (-not (Test-Path $fullPath)) {
+            # Only under -WhatIf.
+            if ($appConfig.AdvancedSettings -or $appConfig.MachineKeys) {
+                Add-WinDSCChange -Result $result -Description "Apply the configured settings to the new application $appName"
             }
             continue
         }
-
-        if (-not (Test-Path $appConfig.ContentPath)) { New-Item -Path $appConfig.ContentPath -ItemType Directory -Force | Out-Null }
-
-        if (-not (Test-Path $fullPath)) {
-            Write-Verbose "Creating WebApp $appName"
-            New-WebApplication -Name $appName -Site $siteName -PhysicalPath $appConfig.ContentPath -ApplicationPool $appConfig.AppPool
-        } else {
-            # Update properties
-            $app = Get-Item $fullPath
-            if ($app.physicalPath -ne $appConfig.ContentPath) {
-                 Set-ItemProperty $fullPath -Name physicalPath -Value $appConfig.ContentPath
+    } else {
+        # Update properties
+        $app = Get-Item $fullPath
+        if ($app.physicalPath -ne $appConfig.ContentPath) {
+            $description = "Set physicalPath of application $appName to '$($appConfig.ContentPath)'"
+            if ($PSCmdlet.ShouldProcess("$siteName/$appName", $description)) {
+                Set-ItemProperty $fullPath -Name physicalPath -Value $appConfig.ContentPath
             }
-             if ($app.applicationPool -ne $appConfig.AppPool) {
-                 Set-ItemProperty $fullPath -Name applicationPool -Value $appConfig.AppPool
+            Add-WinDSCChange -Result $result -Description $description
+        }
+        if ($app.applicationPool -ne $appConfig.AppPool) {
+            $description = "Set applicationPool of application $appName to '$($appConfig.AppPool)'"
+            if ($PSCmdlet.ShouldProcess("$siteName/$appName", $description)) {
+                Set-ItemProperty $fullPath -Name applicationPool -Value $appConfig.AppPool
             }
+            Add-WinDSCChange -Result $result -Description $description
         }
+    }
 
-        # Handle Advanced Settings for WebApp
-        if ($appConfig.AdvancedSettings) {
-            $appAdvList = if ($appConfig.AdvancedSettings -is [array]) { $appConfig.AdvancedSettings } else { @($appConfig.AdvancedSettings) }
-            
-            foreach ($appAdv in $appAdvList) {
-                if ($appAdv) {
-                    foreach ($property in $appAdv.PSObject.Properties) {
-                        $propName = $property.Name
-                        $propValue = Convert-ToHashtable -Obj $property.Value
-                        
-                        if (-not [string]::IsNullOrWhiteSpace($propName)) {
-                            
-                            # Auto-correct PascalCase to camelCase for the IIS provider
-                            if ($propName[0] -cmatch '[A-Z]') {
-                                $propName = [char]::ToLower($propName[0]) + $propName.Substring(1)
-                            }
-        
-                            # Some common "website" properties actually live under virtualDirectoryDefaults or applicationDefaults
-                            if ($propName -match "^physicalPathCredential") {
-                                $propName = "virtualDirectoryDefaults.$propName"
-                            } elseif ($propName -match "^preloadEnabled") {
-                                $propName = "applicationDefaults.$propName"
-                            }
-        
-                            Write-Verbose "Dynamically setting advanced property '$propName' on WebApp '$appName'"
-                            try {
-                                if ($propName -match "/") {
-                                    # It's an explicit WebConfiguration path
-                                    $lastDotIndex = $propName.LastIndexOf('.')
-                                    $lastSlashIndex = $propName.LastIndexOf('/')
-                                    $splitIndex = [Math]::Max($lastDotIndex, $lastSlashIndex)
-                                    if ($splitIndex -gt -1) {
-                                        $filter = $propName.Substring(0, $splitIndex)
-                                        $name = $propName.Substring($splitIndex + 1)
-                                        # Use Location "$siteName/$appName" for nested apps
-                                        Set-WebConfigurationProperty -PSPath "IIS:\" -Location "$siteName/$appName" -Filter $filter -Name $name -Value $propValue -ErrorAction Stop
-                                    } else {
-                                        Write-Warning "WebConfiguration property '$propName' must contain a dot separator for the property name."
-                                    }
-                                } else {
-                                    # It's a standard IIS Site item property - Use $fullPath for nested apps
-                                    Set-ItemProperty $fullPath -Name $propName -Value $propValue -ErrorAction Stop
-                                }
-                                Write-Host "Set $propName on $appName successfully" -ForegroundColor Green
-                            } catch {
-                                Write-Warning "Failed to set property '$propName' on WebApp '$appName'. Check property spelling/casing! Error: $_"
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    # Handle Advanced Settings for WebApp
+    if ($appConfig.AdvancedSettings) {
+        # Use Location "$siteName/$appName" for nested apps
+        Invoke-AdvancedSettingList -Result $result -Settings $appConfig.AdvancedSettings -ItemPath $fullPath -ConfigLocation "$siteName/$appName" -Label "application '$siteName/$appName'"
+    }
 
-        if ($appConfig.MachineKeys) {
-            # Ensure it's treated as a list/array
-            $appMachineKeyList = if ($appConfig.MachineKeys -is [array]) { $appConfig.MachineKeys } else { @($appConfig.MachineKeys) }
-
-            Set-MachineKeyProperty -SitePath "$fullPath" -MachineKeyConfig $appMachineKeyList
-
-        }
-        
+    if ($appConfig.MachineKeys) {
+        Invoke-MachineKeyList -Result $result -MachineKeyConfig $appConfig.MachineKeys -ConfigLocation "$siteName/$appName"
     }
 }
 
+Complete-WinDSCResult -Result $result

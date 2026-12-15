@@ -9,10 +9,6 @@
 
     ExcludeRules = @(
         # The scripts deliberately write coloured progress output for pipeline logs.
-        'PSAvoidUsingWriteHost',
-
-        # -WhatIf / ShouldProcess support is planned as one piece of work across all
-        # scripts (docs/CODE_REVIEW.md, I1). Remove this exclusion when that lands.
-        'PSUseShouldProcessForStateChangingFunctions'
+        'PSAvoidUsingWriteHost'
     )
 }

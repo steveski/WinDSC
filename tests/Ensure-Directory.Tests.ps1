@@ -83,4 +83,76 @@ Describe 'Ensure-Directory.ps1' {
         $config = @{ Path = $dir; Permissions = @([pscustomobject]@{ AccountName = 'Domain\OldUser'; Ensure = 'Absent' }) }
         { Invoke-EnsureDirectory $config } | Should -Not -Throw
     }
+
+    It 'reports Changed on the first run and Unchanged on the next (review B20)' {
+        $config = @{
+            Path        = $dir
+            Attributes  = (New-Attributes @{ ReadOnly = $true })
+            Permissions = @([pscustomobject]@{ AccountName = $currentUser; Access = 'Modify' })
+        }
+
+        $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+        Invoke-EnsureDirectory $config
+        $WinDSCRunResults[0].Status | Should -Be 'Changed'
+        $WinDSCRunResults[0].Changes.Count | Should -Be 3   # folder, attribute, permission
+
+        $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+        Invoke-EnsureDirectory $config
+        $WinDSCRunResults[0].Status | Should -Be 'Unchanged'
+    }
+
+    It 'treats a permission granted with more rights as already in place' {
+        Invoke-EnsureDirectory @{ Path = $dir; Permissions = @([pscustomobject]@{ AccountName = $currentUser; Access = 'FullControl' }) }
+
+        $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+        Invoke-EnsureDirectory @{ Path = $dir; Permissions = @([pscustomobject]@{ AccountName = $currentUser; Access = 'Read' }) }
+        $WinDSCRunResults[0].Status | Should -Be 'Unchanged'
+    }
+
+    It 'reports an unknown access right as Failed and carries on' {
+        $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+        Invoke-EnsureDirectory @{ Path = $dir; Permissions = @(
+            [pscustomobject]@{ AccountName = $currentUser; Access = 'NotARight' }
+            [pscustomobject]@{ AccountName = $currentUser; Access = 'Modify' }
+        ) }
+
+        $WinDSCRunResults[0].Status | Should -Be 'Failed'
+        (Get-Acl -LiteralPath $dir).Access |
+            Where-Object { $_.IdentityReference.Value -eq $currentUser -and -not $_.IsInherited } |
+            Should -Not -BeNullOrEmpty
+    }
+
+    Context '-WhatIf (review I1)' {
+
+        It 'does not create a missing folder' {
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            & $script -Config ([pscustomobject]@{ Path = $dir; Attributes = (New-Attributes @{ Hidden = $true }) }) -WhatIf 6>$null
+
+            Test-Path -LiteralPath $dir | Should -BeFalse
+            $WinDSCRunResults[0].Status | Should -Be 'Changed'
+            ($WinDSCRunResults[0].Changes -join "`n") | Should -Match 'Created folder'
+        }
+
+        It 'does not change attributes or permissions of an existing folder' {
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            $aclBefore = (Get-Acl -LiteralPath $dir).Sddl
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+
+            & $script -Config ([pscustomobject]@{
+                Path        = $dir
+                Attributes  = (New-Attributes @{ Hidden = $true })
+                Permissions = @([pscustomobject]@{ AccountName = $currentUser; Access = 'Modify' })
+            }) -WhatIf 6>$null
+
+            (Get-Item -LiteralPath $dir -Force).Attributes.HasFlag([System.IO.FileAttributes]::Hidden) | Should -BeFalse
+            (Get-Acl -LiteralPath $dir).Sddl | Should -Be $aclBefore
+            $WinDSCRunResults[0].Changes.Count | Should -Be 2
+        }
+
+        It 'does not remove a folder with Ensure = Absent' {
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            & $script -Config ([pscustomobject]@{ Path = $dir; Ensure = 'Absent' }) -WhatIf 6>$null
+            Test-Path -LiteralPath $dir | Should -BeTrue
+        }
+    }
 }
