@@ -14,6 +14,7 @@
             "Name": "Pool1",
             "ManagedRuntimeVersion": "v4.0",
             "ManagedPipelineMode": "Integrated",
+            "IdentityName": "ApplicationPoolIdentity",
             "AdvancedSettings": {
                 "StartMode": "AlwaysRunning"
             }
@@ -22,6 +23,8 @@
             "Name": "Pool2",
             "ManagedRuntimeVersion": "v4.0",
             "ManagedPipelineMode": "Classic",
+            "IdentityName": "#{SvcAccountDomain}#\\#{SvcAccountName}#",
+            "PasswordKey": "SvcAccountPwd",
             "AdvancedSettings": {
                 "StartMode": "AlwaysRunning",
                 "QueueLength": 3123,
@@ -126,7 +129,7 @@
             {
                 "system.webServer/security/authentication/anonymousAuthentication.enabled": true,
                 "system.webServer/security/authentication/anonymousAuthentication.userName": "Domain\\SpecificUser",
-                "system.webServer/security/authentication/anonymousAuthentication.password": "SuperSecret123!",
+                "system.webServer/security/authentication/anonymousAuthentication.password": "#{AnonUserPassword}#",
                 "system.webServer/security/authentication/windowsAuthentication.enabled": false
             }
         ]

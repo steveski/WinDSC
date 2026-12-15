@@ -177,10 +177,74 @@ Describe 'Ensure-AppPool.ps1' {
             ($WinDSCRunResults[0].Changes -join "`n") | Should -Not -Match 'S3cret'
         }
 
-        It 'does not set the identity when IdentityName does not match' {
-            & $script -Config ([pscustomobject]@{ Name = 'Pool1'; IdentityName = 'DOMAIN\other' }) -SvcAccount 'DOMAIN\svc' -SvcAccountPwd 'x'
+        It 'fails, and sets nothing, when an account has no PasswordKey and does not match -SvcAccount' {
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            & $script -Config ([pscustomobject]@{ Name = 'Pool1'; IdentityName = 'DOMAIN\other' }) -SvcAccount 'DOMAIN\svc' -SvcAccountPwd 'x' 3>$null
 
             Should -Invoke Set-ItemProperty -Times 0 -Exactly -ParameterFilter { $Name -eq 'processModel' }
+            $WinDSCRunResults[0].Status | Should -Be 'Failed'
+            ($WinDSCRunResults[0].Errors -join "`n") | Should -Match 'PasswordKey'
+        }
+    }
+
+    Context 'identity per pool (review I3)' {
+
+        AfterEach {
+            Remove-Item Env:\WinDscTestPoolPwdA, Env:\WinDscTestPoolPwdB -ErrorAction SilentlyContinue
+        }
+
+        It 'reads each pool''s password from its own PasswordKey' {
+            $env:WinDscTestPoolPwdA = 'Pwd-A'
+            $env:WinDscTestPoolPwdB = 'Pwd-B'
+
+            & $script -Config ([pscustomobject]@{ Name = 'Pool1'; IdentityName = 'DOMAIN\svcA'; PasswordKey = 'WinDscTestPoolPwdA' })
+            & $script -Config ([pscustomobject]@{ Name = 'Pool1'; IdentityName = 'DOMAIN\svcB'; PasswordKey = 'WinDscTestPoolPwdB' })
+
+            Should -Invoke Set-ItemProperty -Times 1 -Exactly -ParameterFilter {
+                $Name -eq 'processModel' -and $Value.userName -eq 'DOMAIN\svcA' -and $Value.password -eq 'Pwd-A' -and $Value.identityType -eq 3
+            }
+            Should -Invoke Set-ItemProperty -Times 1 -Exactly -ParameterFilter {
+                $Name -eq 'processModel' -and $Value.userName -eq 'DOMAIN\svcB' -and $Value.password -eq 'Pwd-B'
+            }
+        }
+
+        It 'prefers PasswordKey over -SvcAccountPwd' {
+            $env:WinDscTestPoolPwdA = 'Pwd-A'
+            & $script -Config ([pscustomobject]@{ Name = 'Pool1'; IdentityName = 'DOMAIN\svc'; PasswordKey = 'WinDscTestPoolPwdA' }) -SvcAccount 'DOMAIN\svc' -SvcAccountPwd 'legacy'
+
+            Should -Invoke Set-ItemProperty -Times 1 -Exactly -ParameterFilter { $Name -eq 'processModel' -and $Value.password -eq 'Pwd-A' }
+        }
+
+        It 'fails, and sets nothing, when the PasswordKey has no value' {
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            & $script -Config ([pscustomobject]@{ Name = 'Pool1'; IdentityName = 'DOMAIN\svcA'; PasswordKey = 'WinDscTestPoolPwdA' }) 3>$null
+
+            Should -Invoke Set-ItemProperty -Times 0 -Exactly -ParameterFilter { $Name -eq 'processModel' }
+            $WinDSCRunResults[0].Status | Should -Be 'Failed'
+            ($WinDSCRunResults[0].Errors -join "`n") | Should -Match 'WinDscTestPoolPwdA'
+        }
+
+        It 'sets a built-in identity (<identity>) without a password' -TestCases @(
+            @{ Identity = 'ApplicationPoolIdentity' }
+            @{ Identity = 'NetworkService' }
+        ) {
+            Mock Get-ItemProperty { 'SpecificUser' } -ParameterFilter { $Name -eq 'processModel.identityType' }
+            & $script -Config ([pscustomobject]@{ Name = 'Pool1'; IdentityName = $Identity })
+
+            Should -Invoke Set-ItemProperty -Times 1 -Exactly -ParameterFilter { $Name -eq 'processModel.identityType' -and $Value -eq $Identity }
+            Should -Invoke Set-ItemProperty -Times 0 -Exactly -ParameterFilter { $Name -eq 'processModel' }
+        }
+
+        It 'leaves a built-in identity alone when it is already set (as <current>)' -TestCases @(
+            @{ Current = 'ApplicationPoolIdentity' }
+            @{ Current = '4' }
+        ) {
+            Mock Get-ItemProperty { $Current } -ParameterFilter { $Name -eq 'processModel.identityType' }
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            & $script -Config ([pscustomobject]@{ Name = 'Pool1'; IdentityName = 'applicationpoolidentity' })
+
+            Should -Invoke Set-ItemProperty -Times 0 -Exactly
+            $WinDSCRunResults[0].Status | Should -Be 'Unchanged'
         }
     }
 

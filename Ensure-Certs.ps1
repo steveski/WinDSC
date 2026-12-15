@@ -132,11 +132,12 @@ foreach ($cert in $Config) {
         continue
     }
 
-    # Dynamically resolve the password from the pipeline environment variables
-    $certPassword = [Environment]::GetEnvironmentVariable($cert.PasswordKey)
+    # The password comes from an environment variable named by PasswordKey (a pipeline
+    # variable), or else from a SecretManagement secret of that name.
+    $certPassword = Get-WinDSCSecret -Name $cert.PasswordKey
 
     if (-not $certPassword) {
-        Add-WinDSCFailure -Result $result -Message "Failed to resolve password variable '$($cert.PasswordKey)' from environment. Skipping $($cert.SecureFile)"
+        Add-WinDSCFailure -Result $result -Message "No password found for $($cert.SecureFile): set an environment variable or SecretManagement secret named '$($cert.PasswordKey)' (the certificate's PasswordKey). Skipping it."
         Complete-WinDSCResult -Result $result
         continue
     }

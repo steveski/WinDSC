@@ -55,6 +55,32 @@ Describe 'Convert-Tokens.ps1' {
         (Get-Content $file -Raw | ConvertFrom-Json).b | Should -Be 'valueB'
     }
 
+    It 'escapes \ and " in values so a .json file stays valid (review B23)' {
+        $env:WinDscTestTokA = 'DOMAIN\svc'
+        $env:WinDscTestTokB = 'pa"ss'
+        & $script -TargetPath $file 6>$null
+
+        $json = Get-Content $file -Raw | ConvertFrom-Json
+        $json.a | Should -BeExactly 'DOMAIN\svc'
+        $json.b | Should -BeExactly 'pa"ss'
+    }
+
+    It 'with -NoJsonEscape inserts values as they are' {
+        $env:WinDscTestTokB = 'x\y'
+        & $script -TargetPath $file -NoJsonEscape 6>$null
+
+        [System.IO.File]::ReadAllText($file) | Should -Match ([regex]::Escape('"b":"x\y"'))
+    }
+
+    It 'writes UTF-8 without a byte order mark and keeps non-ASCII text' {
+        [System.IO.File]::WriteAllText($file, ('{"a":"#{WinDscTestTokA}#","name":"Zo' + [char]0x00EB + '"}'), (New-Object System.Text.UTF8Encoding $false))
+        & $script -TargetPath $file 6>$null
+
+        $bytes = [System.IO.File]::ReadAllBytes($file)
+        $bytes[0] | Should -Be ([byte][char]'{')
+        ([System.IO.File]::ReadAllText($file) | ConvertFrom-Json).name | Should -BeExactly ('Zo' + [char]0x00EB)
+    }
+
     It 'with -FailOnMissing on a folder writes nothing if any file has a missing token' {
         $folder = Join-Path $TestDrive 'folder'
         New-Item -ItemType Directory -Path $folder | Out-Null

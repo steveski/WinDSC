@@ -83,7 +83,6 @@ stages:
           Copy-Item -Path '$(Build.SourcesDirectory)/Apply-DesiredStateConfiguration.ps1' -Destination '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/Ensure-*.ps1' -Destination '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/WinDSC.Common.ps1' -Destination '${{ parameters.publishPath }}' -Force
-          Copy-Item -Path '$(Build.SourcesDirectory)/Convert-Tokens.ps1' -Destination '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/MachineConfiguration.json' -Destination '${{ parameters.publishPath }}' -Recurse -Force
   
     - task: PublishPipelineArtifact@2
@@ -185,48 +184,43 @@ stages:
               SYSTEM_ACCESSTOKEN: $(System.AccessToken)
 
           - task: PowerShell@2
-            displayName: 'Replace JSON configuration pipeline tokens'
-            inputs:
-              targetType: 'filePath'
-              filePath: '$(workingDirectory)/Convert-Tokens.ps1'
-              arguments: '-TargetPath "$(workingDirectory)/MachineConfiguration.json" -FailOnMissing'
-            # Secret variables are NOT exposed to scripts automatically: every secret
-            # token used in MachineConfiguration.json must be mapped here.
-            # Non-secret variables are available as environment variables without mapping.
-            env:
-              SubstMachineKeyValidationKey: $(SubstMachineKeyValidationKey)
-              SubstMachineKeyDecryptionKey: $(SubstMachineKeyDecryptionKey)
-              SubstGlobalMachineKeyValidationKey: $(SubstGlobalMachineKeyValidationKey)
-              SubstGlobalMachineKeyDecryptionKey: $(SubstGlobalMachineKeyDecryptionKey)
-
-          - task: PowerShell@2
             displayName: 'Apply Desired State Configuration'
             inputs:
               targetType: 'filePath'
               filePath: '$(workingDirectory)/Apply-DesiredStateConfiguration.ps1'
               workingDirectory: '$(workingDirectory)'
-              # Exit code 1 (any resource failed) fails this step; the summary in the
-              # log lists every change and failure.
+              # Exit code 1 (a token without a value, or any resource failed) fails
+              # this step; the summary in the log lists every change and failure.
               arguments: >
                 -ConfigurationPath "$(workingDirectory)/MachineConfiguration.json"
-                -SvcAccount "$(SvcAccountDomain)\$(SvcAccountName)"
                 -WhatIf:$${{ parameters.whatIf }}
-            # Secrets are passed through the environment, never on the command line.
+            # The script resolves #{Name}# tokens in memory, from environment variables,
+            # and never writes them to disk. Non-secret pipeline variables are available
+            # as environment variables without mapping. Secret variables are NOT: every
+            # secret the configuration uses must be mapped here, never on the command line.
             env:
-              WINDSC_SVC_ACCOUNT_PWD: $(SvcAccountPwd)
-              # One entry per certificate: the name is the certificate's PasswordKey
-              # in MachineConfiguration.json, the value is the secret pipeline variable.
+              # #{Name}# tokens in MachineConfiguration.json
+              SubstMachineKeyValidationKey: $(SubstMachineKeyValidationKey)
+              SubstMachineKeyDecryptionKey: $(SubstMachineKeyDecryptionKey)
+              SubstGlobalMachineKeyValidationKey: $(SubstGlobalMachineKeyValidationKey)
+              SubstGlobalMachineKeyDecryptionKey: $(SubstGlobalMachineKeyDecryptionKey)
+              AnonUserPassword: $(AnonUserPassword)
+              # PasswordKey of each app pool: the name is the PasswordKey, the value the
+              # secret pipeline variable. One entry per service account.
+              SvcAccountPwd: $(SvcAccountPwd)
+              # PasswordKey of each certificate.
               TheApp_Dev: $(TheApp_Dev)
 
           - task: PowerShell@2
-            displayName: 'Clean up certificates and resolved configuration'
+            displayName: 'Clean up certificates and configuration'
             condition: always()
             inputs:
               targetType: 'inline'
               workingDirectory: '$(workingDirectory)'
               script: |
-                # Certificates\ holds PFX files; the token-resolved configuration holds
-                # machine keys and passwords. Neither should stay on the server.
+                # Certificates\ holds PFX files, which should not stay on the server.
+                # The configuration holds no secrets (tokens are resolved in memory), but
+                # is cleaned up too, so the folder keeps nothing from the run.
                 foreach ($path in @("Certificates", "MachineConfiguration.json")) {
                     if (Test-Path $path) {
                         Write-Host "Removing $path..." -ForegroundColor Cyan

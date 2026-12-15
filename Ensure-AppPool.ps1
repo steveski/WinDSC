@@ -9,8 +9,22 @@
         "Name": "Pool1",
         "ManagedRuntimeVersion": "v4.0",
         "ManagedPipelineMode": "Integrated",
+        "IdentityName": "DOMAIN\\svc-app1",
+        "PasswordKey": "SvcApp1Pwd",
         "AdvancedSettings": { "StartMode": "AlwaysRunning" }
     }
+
+    IdentityName is an account (DOMAIN\user), or one of the built-in identities
+    ApplicationPoolIdentity, NetworkService, LocalService or LocalSystem. An account
+    needs PasswordKey: the name of the environment variable, or SecretManagement
+    secret, that holds its password. Each pool can have its own account.
+
+.PARAMETER SvcAccount
+    Deprecated. Used only for a pool whose IdentityName equals it and that has no
+    PasswordKey; the password is then SvcAccountPwd.
+
+.PARAMETER SvcAccountPwd
+    Deprecated, with SvcAccount.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param (
@@ -139,38 +153,93 @@ if ($advSettings) {
     }
 }
 
-# 4 Set AppPool Identity if provided
-$IdentityName = $Config.IdentityName
-if ($SvcAccount -and $SvcAccount -eq $IdentityName) {
-    # Compare first: setting the identity recycles the pool, so only do it when the
-    # account, identity type or password differs. The password is never shown.
-    $identityIsCurrent = $false
+# 4. Set the app pool identity, if configured
+$identityName = [string]$Config.IdentityName
+
+# identityType as IIS stores it: by name or, from some providers, by number.
+$builtInIdentities = @{
+    LocalSystem             = 0
+    LocalService            = 1
+    NetworkService          = 2
+    ApplicationPoolIdentity = 4
+}
+
+if (-not $identityName) {
+    Write-Verbose "No IdentityName for app pool '$poolName'; its identity is not managed"
+} elseif ($builtInIdentities.ContainsKey($identityName)) {
+    $identityName = ($builtInIdentities.Keys | Where-Object { $_ -eq $identityName })   # canonical casing
+    $currentType = $null
     try {
-        $currentUser = [string](Get-ItemProperty -Path $poolPath -Name processModel.userName -ErrorAction Stop)
         $currentType = [string](Get-ItemProperty -Path $poolPath -Name processModel.identityType -ErrorAction Stop)
-        $currentPwd  = [string](Get-ItemProperty -Path $poolPath -Name processModel.password -ErrorAction Stop)
-        $identityIsCurrent = ($currentUser -eq $SvcAccount) -and
-                             ($currentType -in @('SpecificUser', '3')) -and
-                             ($currentPwd -ceq $SvcAccountPwd)
-        $currentPwd = $null
     } catch {
-        Write-Verbose "Could not read the identity of app pool '$poolName'; it will be set. $_"
+        Write-Verbose "Could not read the identity type of app pool '$poolName'; it will be set. $_"
     }
 
-    if ($identityIsCurrent) {
-        Write-Verbose "App pool '$poolName' already runs as '$SvcAccount'"
+    if ($currentType -in @($identityName, [string]$builtInIdentities[$identityName])) {
+        Write-Verbose "App pool '$poolName' already runs as $identityName"
     } else {
-        $description = "Set identity to '$SvcAccount'"
+        $description = "Set identity to $identityName"
         if ($PSCmdlet.ShouldProcess($poolName, $description)) {
             try {
-                Set-ItemProperty -Path $poolPath -Name processModel -Value @{ userName = "$SvcAccount"; password = "$SvcAccountPwd"; identityType = 3 } -ErrorAction Stop
+                Set-ItemProperty -Path $poolPath -Name processModel.identityType -Value $identityName -ErrorAction Stop
                 Add-WinDSCChange -Result $result -Description $description
             } catch {
-                Add-WinDSCFailure -Result $result -Message "Failed to set the identity of app pool '$poolName' to '$SvcAccount': $($_.Exception.Message)"
+                Add-WinDSCFailure -Result $result -Message "Failed to set the identity of app pool '$poolName' to ${identityName}: $($_.Exception.Message)"
             }
         } else {
             Add-WinDSCChange -Result $result -Description $description
         }
+    }
+} else {
+    # A specific account. Its password comes from the pool's PasswordKey or, for older
+    # configurations, from the deprecated -SvcAccount/-SvcAccountPwd parameters.
+    $password = $null
+    if ($Config.PasswordKey) {
+        $password = Get-WinDSCSecret -Name $Config.PasswordKey
+        if ([string]::IsNullOrEmpty($password)) {
+            Add-WinDSCFailure -Result $result -Message "App pool '$poolName': no password found for '$identityName'. Set an environment variable or SecretManagement secret named '$($Config.PasswordKey)' (the pool's PasswordKey)."
+        }
+    } elseif ($SvcAccount -and $SvcAccount -eq $identityName) {
+        $password = $SvcAccountPwd
+        if ([string]::IsNullOrEmpty($password)) {
+            Add-WinDSCFailure -Result $result -Message "App pool '$poolName': -SvcAccount '$identityName' was given without a password."
+        }
+    } else {
+        Add-WinDSCFailure -Result $result -Message "App pool '$poolName': IdentityName '$identityName' needs a PasswordKey, the name of the environment variable or SecretManagement secret that holds the account's password."
+    }
+
+    if (-not [string]::IsNullOrEmpty($password)) {
+        # Compare first: setting the identity recycles the pool, so only do it when the
+        # account, identity type or password differs. The password is never shown.
+        $identityIsCurrent = $false
+        try {
+            $currentUser = [string](Get-ItemProperty -Path $poolPath -Name processModel.userName -ErrorAction Stop)
+            $currentType = [string](Get-ItemProperty -Path $poolPath -Name processModel.identityType -ErrorAction Stop)
+            $currentPwd  = [string](Get-ItemProperty -Path $poolPath -Name processModel.password -ErrorAction Stop)
+            $identityIsCurrent = ($currentUser -eq $identityName) -and
+                                 ($currentType -in @('SpecificUser', '3')) -and
+                                 ($currentPwd -ceq $password)
+            $currentPwd = $null
+        } catch {
+            Write-Verbose "Could not read the identity of app pool '$poolName'; it will be set. $_"
+        }
+
+        if ($identityIsCurrent) {
+            Write-Verbose "App pool '$poolName' already runs as '$identityName'"
+        } else {
+            $description = "Set identity to '$identityName'"
+            if ($PSCmdlet.ShouldProcess($poolName, $description)) {
+                try {
+                    Set-ItemProperty -Path $poolPath -Name processModel -Value @{ userName = $identityName; password = $password; identityType = 3 } -ErrorAction Stop
+                    Add-WinDSCChange -Result $result -Description $description
+                } catch {
+                    Add-WinDSCFailure -Result $result -Message "Failed to set the identity of app pool '$poolName' to '$identityName': $($_.Exception.Message)"
+                }
+            } else {
+                Add-WinDSCChange -Result $result -Description $description
+            }
+        }
+        $password = $null
     }
 }
 

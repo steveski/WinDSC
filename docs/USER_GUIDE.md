@@ -61,7 +61,7 @@ Despite the name, WinDSC does **not** use the PowerShell Desired State Configura
 | **Configuration block** | One object in the top-level JSON array. It applies to the servers listed in its `TargetMachineNames`. |
 | **Target machine** | The server on which the scripts run. It is matched by `$env:COMPUTERNAME`. |
 | **Ensure** | Per-resource switch: `Present` (default) creates or updates the resource; `Absent` removes it. |
-| **Token** | A placeholder of the form `#{Name}#` that `Convert-Tokens.ps1` replaces with a secret or an environment-specific value before the configuration is applied. |
+| **Token** | A placeholder of the form `#{Name}#` for a secret or an environment-specific value. The orchestrator replaces it in memory, from an environment variable or a SecretManagement secret called `Name`, before anything is applied. |
 | **Advanced setting** | A free-form key/value pair passed straight to the IIS configuration system, for properties that have no dedicated field in the schema. |
 
 ---
@@ -78,10 +78,10 @@ Despite the name, WinDSC does **not** use the PowerShell Desired State Configura
 | `Ensure-Hosts.ps1` | Adds, updates or removes entries in `%windir%\System32\drivers\etc\hosts`. |
 | `Ensure-EventLog.ps1` | Creates or removes Event Log sources. |
 | `Ensure-Certs.ps1` | Imports PFX certificates and grants private-key access, or removes certificates by thumbprint. |
-| `WinDSC.Common.ps1` | Shared helpers used by all the scripts: per-resource results for the run summary, and setting an IIS property only when it differs. Must be deployed with the other scripts. |
-| `Convert-Tokens.ps1` | Replaces `#{Token}#` placeholders in a file or folder with values from environment variables or a hashtable. |
+| `WinDSC.Common.ps1` | Shared helpers used by all the scripts: per-resource results for the run summary, secret lookup and token resolution, and setting an IIS property only when it differs. Must be deployed with the other scripts. |
+| `Convert-Tokens.ps1` | Optional. Replaces `#{Token}#` placeholders **in a file** (or a folder of files). The orchestrator does not need it; see [7.2](#72-convert-tokensps1). |
 | `Export-IISConfiguration.ps1` | Reads an existing IIS site, its applications and its pools, and writes them out as text or as JSON in roughly the WinDSC schema. |
-| `Apply-DesiredStateConfiguration.yml` | Azure DevOps YAML pipeline that packages the scripts, deploys them to an environment of registered VMs, downloads certificates, substitutes tokens and runs the orchestrator. |
+| `Apply-DesiredStateConfiguration.yml` | Azure DevOps YAML pipeline that packages the scripts, deploys them to an environment of registered VMs, downloads certificates and runs the orchestrator. |
 | `MachineConfiguration.json` | Sample configuration covering every resource type. |
 | `tests\` | Automated tests (Pester 5) and the runner `tests\Invoke-Tests.ps1`. See [12.4](#124-running-the-automated-tests). |
 | `PSScriptAnalyzerSettings.psd1` | Static-analysis rules the scripts must pass. |
@@ -119,6 +119,7 @@ Despite the name, WinDSC does **not** use the PowerShell Desired State Configura
 ```
 Apply-DesiredStateConfiguration.ps1
  ├─ Load and parse the JSON file (stop on failure)
+ ├─ Resolve #{Name}# tokens in this machine's blocks, in memory (stop if any has no value)
  ├─ Import WebAdministration
  └─ For EACH configuration block whose TargetMachineNames contains $env:COMPUTERNAME:
       0.   TimeZone                    (inline)
@@ -184,7 +185,7 @@ Use `-ResultPath <file>` to also write the results as JSON, for example to keep 
 ### 4.3 WhatIf: see what would change
 
 ```powershell
-.\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.resolved.json -WhatIf
+.\Apply-DesiredStateConfiguration.ps1 -WhatIf
 ```
 
 `-WhatIf` changes nothing. It prints a `What if:` line for each change and lists them all in the summary, as `Changed`. Things to know:
@@ -192,7 +193,8 @@ Use `-ResultPath <file>` to also write the results as JSON, for example to keep 
 - When a resource does not exist yet (a new folder, pool or site), its creation is listed with one extra line, *"Apply the configured … to the new …"*. Its individual settings cannot be compared before it exists.
 - Under `-WhatIf` the PFX files are still opened, to read their thumbprints and check the passwords, but nothing is imported.
 - The `-ResultPath` report is still written.
-- The time zone, features, ACLs, shares, hosts entries, event sources and certificates all honour `-WhatIf`. `Convert-Tokens.ps1` does not: it is a separate step that writes the resolved file.
+- The time zone, features, ACLs, shares, hosts entries, event sources and certificates all honour `-WhatIf`.
+- Every token must still have a value: a `-WhatIf` run with a missing token stops before anything is compared.
 
 ---
 
@@ -204,23 +206,20 @@ Use `-ResultPath <file>` to also write the results as JSON, for example to keep 
    Get-ChildItem C:\WinDSC -Recurse | Unblock-File
    ```
 3. Edit `MachineConfiguration.json`. Add the server's `COMPUTERNAME` to `TargetMachineNames` and remove resources you do not need.
-4. Supply token values and certificate passwords as environment variables (see sections [7](#7-token-substitution) and [8](#8-secrets-service-accounts-and-certificates)), and resolve the tokens **into a copy** of the file:
+4. Supply the token values, app pool passwords and certificate passwords as environment variables in the same session (see sections [7](#7-token-substitution) and [8](#8-secrets-service-accounts-and-certificates)), or store them with SecretManagement:
    ```powershell
-   cd C:\WinDSC
-   Copy-Item .\MachineConfiguration.json .\MachineConfiguration.resolved.json
    $env:SubstMachineKeyValidationKey = '<128 hex chars>'
    $env:SubstMachineKeyDecryptionKey = '<64 hex chars>'
-   .\Convert-Tokens.ps1 -TargetPath .\MachineConfiguration.resolved.json
+   $env:SvcAccountPwd = Read-Host 'Service account password'   # a pool's PasswordKey
    ```
 5. Place any PFX files referenced by `Certificates[].SecureFile` in `C:\WinDSC\Certificates\`.
 6. From an **elevated** Windows PowerShell 5.1 prompt, run:
    ```powershell
    cd C:\WinDSC
-   .\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.resolved.json -Verbose
+   .\Apply-DesiredStateConfiguration.ps1 -Verbose
    ```
-   To set an app pool identity, also set `$env:WINDSC_SVC_ACCOUNT_PWD` and pass `-SvcAccount 'DOMAIN\svc-app'` (see [8.1](#81-application-pool-service-account)).
    To preview the changes first, run the same command with `-WhatIf` (see [4.3](#43-whatif-see-what-would-change)).
-7. Delete `MachineConfiguration.resolved.json` and the `Certificates` folder afterwards. They contain secrets.
+7. Delete the `Certificates` folder afterwards, and close the session (or remove the environment variables). The configuration file itself is never changed, so it holds no secrets.
 
 ---
 
@@ -347,7 +346,8 @@ If a share already exists but points to a different folder, the script warns and
 | `ManagedRuntimeVersion` | string | `"v4.0"`, `"v2.0"` or `""` (No Managed Code). If omitted, the current value is left unchanged (new pools get the IIS default, `v4.0`). |
 | `ManagedPipelineMode` | string | `"Integrated"` or `"Classic"`. If omitted, the current value is left unchanged. |
 | `Enable32BitAppOnWin64` | bool | If omitted, the current value is left unchanged. |
-| `IdentityName` | string | Service account for the pool. Applied only when it exactly equals the `-SvcAccount` value passed to the orchestrator (see [8.1](#81-application-pool-service-account)). |
+| `IdentityName` | string | Who the pool runs as: an account (`DOMAIN\\user`), or one of `ApplicationPoolIdentity`, `NetworkService`, `LocalService`, `LocalSystem`. If omitted, the identity is left unchanged. See [8.1](#81-application-pool-service-account). |
+| `PasswordKey` | string | For an account: the name of the environment variable or SecretManagement secret that holds its password. Each pool can use a different account. |
 | `AdvancedSettings` | object | Any app pool property (see below). |
 
 **App pool `AdvancedSettings` key rules**
@@ -368,6 +368,7 @@ Example:
   "ManagedRuntimeVersion": "v4.0",
   "ManagedPipelineMode": "Integrated",
   "IdentityName": "#{SvcAccountDomain}#\\#{SvcAccountName}#",
+  "PasswordKey": "SvcAccountPwd",
   "AdvancedSettings": {
     "StartMode": "AlwaysRunning",
     "QueueLength": 3000,
@@ -473,7 +474,7 @@ A source that is already registered to a different log is reported but not moved
 | Property | Type | Description |
 |---|---|---|
 | `SecureFile` | string | PFX file name. It is read from `.\Certificates\<SecureFile>`. In the pipeline it is also the Azure DevOps secure file name. |
-| `PasswordKey` | string | Name of the **environment variable** that holds the PFX password. |
+| `PasswordKey` | string | Name of the **environment variable**, or SecretManagement secret, that holds the PFX password. |
 | `ManageForAccount` | string | `Computer` → `LocalMachine\My`; `User` → `CurrentUser\My` of the account running the script. |
 | `ReadAccessAccounts` | array of string | Accounts given **Read** access to the private key. Machine store only. |
 | `Accounts` | object | Optional map of `account → "Read"` or `"FullControl"` for private-key access, applied with `icacls`. Machine store only. |
@@ -492,16 +493,32 @@ Private keys are imported as **exportable** and persisted to the machine key sto
 
 ## 7. Token substitution
 
-`Convert-Tokens.ps1` lets you keep one configuration file for all environments and keep secrets out of source control.
+Tokens let you keep one configuration file for all environments and keep secrets out of source control. Write `#{Name}#` anywhere in a string value:
 
-```powershell
-.\Convert-Tokens.ps1 -TargetPath <file-or-folder> [-TokenPrefix '#{'] [-TokenSuffix '}#'] [-Values @{ Name = 'value' }]
+```json
+"system.web/machineKey/validationKey": "#{SubstMachineKeyValidationKey}#",
+"IdentityName": "#{SvcAccountDomain}#\\#{SvcAccountName}#"
 ```
 
-- Every `#{Name}#` in the file (or in every file under a folder, recursively) is replaced. The value is looked up first in `-Values`, then in an environment variable called `Name`.
-- By default, tokens without a value are left in place with a warning (`Missing Value for Token`). With **`-FailOnMissing`**, the script exits with code 1 and writes **no** files if any token is missing. The pipeline uses `-FailOnMissing`, and you should too.
-- The file is **overwritten in place** and saved as UTF-8 with a BOM. Run it against a copy when working manually.
-- Values are inserted **as raw text and are not JSON-escaped**. A value containing `\` or `"` will produce invalid JSON or a different string. Keep values JSON-safe, or put a JSON escape in the template around the token, as the sample does with `"#{SvcAccountDomain}#\\#{SvcAccountName}#"`.
+### 7.1 How the orchestrator resolves tokens
+
+- After reading the JSON, the orchestrator replaces every token in the configuration blocks for **this machine**. Blocks for other machines are not resolved, so their tokens need no value here.
+- A token's value comes from the **environment variable** called `Name`. If there is none and the PowerShell **SecretManagement** module is installed with a registered vault, it comes from `Get-Secret -Name Name`.
+- Tokens are replaced **in memory**. The configuration file is never changed, so no secret is written to disk.
+- A value can contain any character, including `\` and `"`. It is put into the string after the JSON has been parsed, so no JSON escaping is needed.
+- If **any** token has no value, nothing is applied: the run lists the missing names and exits with code 1. This also applies to `-WhatIf`.
+- Tokens in `TargetMachineNames` are not supported: machines are matched before tokens are resolved.
+
+To use SecretManagement on a server (no pipeline):
+
+```powershell
+Install-Module Microsoft.PowerShell.SecretManagement, Microsoft.PowerShell.SecretStore -Scope AllUsers
+Register-SecretVault -Name WinDSC -ModuleName Microsoft.PowerShell.SecretStore -DefaultVault
+Set-Secret -Name SubstMachineKeyValidationKey -Secret '<128 hex chars>'
+Set-Secret -Name SvcAccountPwd -Secret (Read-Host 'Service account password' -AsSecureString)
+```
+
+The vault must be readable by the account that runs WinDSC, without a prompt. A SecretStore vault is per user and asks for a password by default. For unattended runs, configure it for that account with `Set-SecretStoreConfiguration -Authentication None`, or use a vault extension for your enterprise store (for example Azure Key Vault, CyberArk or HashiCorp Vault).
 
 Tokens used by the sample configuration:
 
@@ -509,8 +526,22 @@ Tokens used by the sample configuration:
 |---|---|
 | `SubstGlobalMachineKeyValidationKey`, `SubstGlobalMachineKeyDecryptionKey` | Server-wide machine key |
 | `SubstMachineKeyValidationKey`, `SubstMachineKeyDecryptionKey` | Site-specific machine key |
+| `AnonUserPassword` | Password of the anonymous-authentication user of `Site3` |
 | `AbsentCertThumbprint_SomeOldCert` | Certificate to remove |
-| `SvcAccountDomain`, `SvcAccountName` | Service account, used for private-key access |
+| `SvcAccountDomain`, `SvcAccountName` | Service account, used for `Pool2` and for private-key access |
+
+### 7.2 `Convert-Tokens.ps1`
+
+The orchestrator does not need this script, and the pipeline no longer runs it. It is kept for files other than the configuration, and for when a file must be resolved before it is copied somewhere.
+
+```powershell
+.\Convert-Tokens.ps1 -TargetPath <file-or-folder> [-TokenPrefix '#{'] [-TokenSuffix '}#'] [-Values @{ Name = 'value' }] [-FailOnMissing] [-NoJsonEscape]
+```
+
+- Every `#{Name}#` in the file (or in every file under a folder, recursively) is replaced. The value is looked up first in `-Values`, then in an environment variable called `Name`.
+- By default, tokens without a value are left in place with a warning (`Missing Value for Token`). With **`-FailOnMissing`**, the script exits with code 1 and writes **no** files if any token is missing.
+- The file is **overwritten in place**, as UTF-8 without a byte order mark, so the resolved file holds the secrets. Run it against a copy, and delete the copy afterwards.
+- In `.json` files, values are escaped for a JSON string, so a `\` or `"` in a value keeps the file valid. Use `-NoJsonEscape` only when a token stands for a JSON fragment.
 
 ---
 
@@ -518,24 +549,34 @@ Tokens used by the sample configuration:
 
 ### 8.1 Application pool service account
 
-The orchestrator takes one service account per run. Pass the account name as a parameter and the password in the `WINDSC_SVC_ACCOUNT_PWD` environment variable:
+Each app pool names its own identity, so different pools can run as different accounts:
 
-```powershell
-$env:WINDSC_SVC_ACCOUNT_PWD = Read-Host 'Service account password'
-.\Apply-DesiredStateConfiguration.ps1 -SvcAccount 'DOMAIN\svc-app'
-Remove-Item Env:\WINDSC_SVC_ACCOUNT_PWD
+```json
+{ "Name": "ShopPool", "IdentityName": "CONTOSO\\svc-shop", "PasswordKey": "SvcShopPwd" },
+{ "Name": "ApiPool",  "IdentityName": "CONTOSO\\svc-api",  "PasswordKey": "SvcApiPwd" },
+{ "Name": "WebPool",  "IdentityName": "ApplicationPoolIdentity" }
 ```
 
-The `-SvcAccountPwd` parameter still works and overrides the environment variable. Avoid it, though: a password on the command line is visible to other processes and to command-line auditing.
+- An account needs `PasswordKey`: the name of the environment variable, or SecretManagement secret, that holds the password. The password is never written to the console, the summary or the `-ResultPath` report.
+- `ApplicationPoolIdentity`, `NetworkService`, `LocalService` and `LocalSystem` need no password.
+- A pool without `IdentityName` keeps its current identity, which is `ApplicationPoolIdentity` for new pools.
+- An account without a password source, or a `PasswordKey` with no value, is reported as `Failed`, and the identity is left unchanged.
+- The identity is only written when the account, the identity type or the password differs from what the pool has. Writing it recycles the pool, so an unchanged identity does not recycle the pool. A changed password is detected and applied.
 
-An app pool is given that identity (`SpecificUser`) only when its `IdentityName` exactly equals `-SvcAccount`. Pools without a matching `IdentityName` keep their current identity, which is `ApplicationPoolIdentity` for new pools. The identity is only written when the account, the identity type or the password differs from what the pool has. Writing it recycles the pool, so an unchanged identity no longer recycles the pool on every run. A changed password is detected and applied. To use several different service accounts, run the orchestrator once per account, or extend the script (see the review document).
+```powershell
+$env:SvcShopPwd = Read-Host 'svc-shop password'
+$env:SvcApiPwd  = Read-Host 'svc-api password'
+.\Apply-DesiredStateConfiguration.ps1
+```
+
+**Older configurations:** the `-SvcAccount` parameter (with the password in `$env:WINDSC_SVC_ACCOUNT_PWD` or `-SvcAccountPwd`) still works, for pools whose `IdentityName` equals it and that have no `PasswordKey`. It is deprecated. Move each such pool to a `PasswordKey`.
 
 ### 8.2 Certificate files and passwords
 
 On each run the certificate step expects:
 
 1. A file `Certificates\<SecureFile>` in the folder that contains the scripts. To use another folder, call `Ensure-Certs.ps1` directly with `-CertificateFolder`.
-2. An environment variable whose **name** is the certificate's `PasswordKey` and whose **value** is the PFX password.
+2. An environment variable (or SecretManagement secret) whose **name** is the certificate's `PasswordKey` and whose **value** is the PFX password.
 
 Manual example:
 
@@ -544,7 +585,7 @@ cd C:\WinDSC                    # the folder that contains the scripts
 New-Item .\Certificates -ItemType Directory -Force
 Copy-Item \\fileserver\certs\TheApp_Dev.pfx .\Certificates\
 $env:TheApp_Dev = Read-Host 'PFX password'   # PasswordKey = "TheApp_Dev"
-.\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.resolved.json
+.\Apply-DesiredStateConfiguration.ps1
 Remove-Item .\Certificates -Recurse -Force
 Remove-Item Env:\TheApp_Dev
 ```
@@ -552,8 +593,8 @@ Remove-Item Env:\TheApp_Dev
 ### 8.3 What must never be committed
 
 - PFX files. The `.gitignore` does not exclude `*.pfx` or `Certificates/` yet, so add them.
-- Real passwords or machine keys. Always use tokens. The sample file contains a literal anonymous-user password for illustration only.
-- Token-resolved copies of the configuration.
+- Real passwords or machine keys. Always use tokens, or `PasswordKey` for app pools and certificates.
+- Files resolved with `Convert-Tokens.ps1`.
 
 ---
 
@@ -570,10 +611,8 @@ Remove-Item Env:\TheApp_Dev
 | **Deploy** (deployment job, `rolling`, `maxParallel: 100%`) | Runs on **every VM** in environment `<environment>-<serverGroup>`: |
 | 1. Download artifact | Into `$(Pipeline.Workspace)/$(Build.DefinitionName)`. |
 | 2. Download secure files | For each certificate in this machine's block, looks up `SecureFile` in the project's Secure Files library through the REST API (using `System.AccessToken`) and saves it to `Certificates\`. |
-| 3. Replace tokens | Runs `Convert-Tokens.ps1` on the JSON. Values come from pipeline variables mapped to environment variables. |
-| 3. Replace tokens (detail) | Uses `-FailOnMissing`, so a secret that is not mapped stops the deployment instead of being applied as literal `#{…}#` text. |
-| 4. Apply | Runs the orchestrator with `-SvcAccount "$(SvcAccountDomain)\$(SvcAccountName)"`. The password and the certificate passwords are passed through the step's `env:` block, not on the command line. The step fails if any resource fails (exit code 1). The log ends with the summary. |
-| 5. Clean up | Always deletes `Certificates\` and the token-resolved `MachineConfiguration.json`. |
+| 3. Apply | Runs the orchestrator, which resolves the tokens in memory. Token values, app pool passwords and certificate passwords come from pipeline variables, passed through the step's `env:` block, never on the command line. The step fails if a token has no value or any resource fails (exit code 1). The log ends with the summary. |
+| 4. Clean up | Always deletes `Certificates\` and the downloaded `MachineConfiguration.json` (which holds no secrets). |
 
 ### 9.2 Parameters
 
@@ -591,7 +630,8 @@ Remove-Item Env:\TheApp_Dev
 3. **Variable groups** (*Pipelines → Library*):
    - `ServiceAccounts<environment><serverGroup>`, e.g. `ServiceAccountsDevinternal`:
      - `SvcAccountDomain`, `SvcAccountName`
-     - `SvcAccountPwd` (secret)
+     - `SvcAccountPwd` (secret), and one more per service account, named after each pool's `PasswordKey`
+     - `AnonUserPassword` (secret), if you keep the sample's `Site3`
      - `SubstMachineKeyValidationKey`, `SubstMachineKeyDecryptionKey` (secret)
      - `SubstGlobalMachineKeyValidationKey`, `SubstGlobalMachineKeyDecryptionKey` (secret — see 9.4)
      - one variable per certificate `PasswordKey`, e.g. `TheApp_Dev` (secret)
@@ -605,8 +645,11 @@ Remove-Item Env:\TheApp_Dev
 
 Azure DevOps exposes **non-secret** variables to scripts as environment variables automatically. **Secret** variables are exposed only when they are mapped explicitly under the step's `env:` block. In practice:
 
-- Every secret token used in the JSON must be added to the `env:` block of the *Replace JSON configuration pipeline tokens* step. The four machine-key tokens from the sample are mapped already. If you forget one, the step fails and lists the missing token names.
-- Every secret certificate password must be added to the `env:` block of the *Apply Desired State Configuration* step, under the name used in `PasswordKey`. The sample's `TheApp_Dev` is mapped as an example. Replace it with your own names. If a mapped variable is not defined, the agent passes the literal text `$(Name)`, and the certificate import fails with a password error.
+All secrets go in the `env:` block of the *Apply Desired State Configuration* step:
+
+- Every secret **token** used in the JSON, under the token's name. The machine-key tokens and `AnonUserPassword` from the sample are mapped already. If you forget one, the step fails before anything is applied and lists the missing token names.
+- Every app pool **`PasswordKey`** and every certificate **`PasswordKey`**, under that name. The sample maps `SvcAccountPwd` and `TheApp_Dev`. Replace them with your own names.
+- If a mapped variable is not defined, the agent passes the literal text `$(Name)` as its value. The token is then "resolved" to that text, and the resource fails later, for example with a logon or password error.
 
 ### 9.5 Running
 
@@ -651,19 +694,13 @@ $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 Start-Transcript -Path "C:\ProgramData\WinDSC\Logs\$(Get-Date -f yyyyMMdd-HHmmss).log"
 try {
-    Copy-Item .\MachineConfiguration.json .\MachineConfiguration.resolved.json -Force
-    # Values from your secret store (e.g. SecretManagement, CyberArk, Vault)
-    $values = @{
-        SubstMachineKeyValidationKey = (Get-Secret WinDSC-ValKey -AsPlainText)
-        SubstMachineKeyDecryptionKey = (Get-Secret WinDSC-DecKey -AsPlainText)
-    }
-    .\Convert-Tokens.ps1 -TargetPath .\MachineConfiguration.resolved.json -Values $values
-    .\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.resolved.json `
-        -ResultPath "C:\ProgramData\WinDSC\Logs\$(Get-Date -f yyyyMMdd-HHmmss).json"
-    if ($LASTEXITCODE -ne 0) { throw "WinDSC reported failed resources (exit code $LASTEXITCODE)." }
+    # Tokens and passwords are read from SecretManagement (a vault registered for the
+    # account this runs as, see 7.1), or from environment variables set here.
+    .\Apply-DesiredStateConfiguration.ps1 -ResultPath "C:\ProgramData\WinDSC\Logs\$(Get-Date -f yyyyMMdd-HHmmss).json"
+    if ($LASTEXITCODE -ne 0) { throw "WinDSC reported failed resources or missing tokens (exit code $LASTEXITCODE)." }
 }
 finally {
-    Remove-Item .\MachineConfiguration.resolved.json, .\Certificates -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item .\Certificates -Recurse -Force -ErrorAction SilentlyContinue
     Stop-Transcript
 }
 ```
@@ -707,7 +744,7 @@ The export covers the site, its first-level applications and the app pools they 
 The scripts write to the console. Use `-Verbose` for per-resource detail, and `Start-Transcript` (or the pipeline log) to keep a record. Start with the **summary** at the end of the output and the exit code (see [4.2](#42-idempotency-results-and-exit-code)). Then check for:
 
 - `WARNING:` lines. Each failure is shown as a warning when it happens, and again in the summary.
-- `Missing Value for Token`. An unresolved token was left in the configuration.
+- `token(s) … have no value, so nothing was applied`. Set the listed environment variables or secrets.
 - `No configuration found for machine`. The server name is not in any `TargetMachineNames`.
 
 ### 12.2 Common problems
@@ -715,12 +752,13 @@ The scripts write to the console. Use `-Verbose` for per-resource detail, and `S
 | Symptom | Cause / fix |
 |---|---|
 | `… stopped with an error: …` in the summary | A helper script stopped part-way. The resources it had finished are listed separately. The message names the cause. |
-| `Failed to parse JSON configuration file` | An unescaped `\` or `"` in a value, often introduced by a substituted token. Validate with `Get-Content file -Raw \| ConvertFrom-Json`. |
+| `Failed to parse JSON configuration file` | A syntax error in the file, for example an unescaped `\` or `"`. Validate with `Get-Content file -Raw \| ConvertFrom-Json`. Token values cannot cause this. |
 | `Failed to set property 'X' … Check property spelling/casing!` | The property does not exist at that path. Check its name in `%windir%\System32\inetsrv\config\schema\IIS_schema.xml`, or with `Get-ItemProperty IIS:\Sites\<site> \| fl *`. |
-| App pool identity not applied | `IdentityName` does not exactly match `-SvcAccount`, or `-SvcAccount` was not passed. |
+| `IdentityName '…' needs a PasswordKey` | The pool names an account but no password source. Add `PasswordKey`. |
+| `no password found for '…'` (app pool) | The environment variable or secret named by the pool's `PasswordKey` does not exist in the process (see [9.4](#94-secret-variables-and-environment-mapping)). |
 | `Certificate file not found` | The PFX is not in the `Certificates` folder next to the scripts. The certificate is reported as `Failed` and the run continues. |
-| `Failed to resolve password variable` | The environment variable named by `PasswordKey` is not set in the process (see [9.4](#94-secret-variables-and-environment-mapping)). |
-| App pool fails to start with a logon failure | Wrong password. If you pass `-SvcAccountPwd` on the command line, `$`, `` ` `` or `"` in it are interpreted by PowerShell. Use `WINDSC_SVC_ACCOUNT_PWD` instead. |
+| `No password found for <file>.pfx` | The environment variable or secret named by the certificate's `PasswordKey` does not exist in the process (see [9.4](#94-secret-variables-and-environment-mapping)). |
+| App pool fails to start with a logon failure | Wrong password, or the pipeline variable named by `PasswordKey` is not defined (the pool then gets the text `$(Name)`). |
 | Feature installed but not working | A reboot is pending. Check `Get-WindowsFeature` and restart. |
 
 ### 12.3 Testing a configuration safely
@@ -734,8 +772,9 @@ The repository includes automated tests for the **scripts**, not for your config
 | Test file | Covers |
 |---|---|
 | `ScriptAnalyzer.Tests.ps1` | Every script parses. The product scripts pass PSScriptAnalyzer with `PSScriptAnalyzerSettings.psd1`. The sample JSON is valid. |
-| `Apply-DesiredStateConfiguration.Tests.ps1` | The orchestrator end to end, on folders under the test folder: exit codes, summary, `-WhatIf`, `-ResultPath`, running from another folder. |
-| `Convert-Tokens.Tests.ps1` | Token replacement, `-Values` priority, `-FailOnMissing`. |
+| `Apply-DesiredStateConfiguration.Tests.ps1` | The orchestrator end to end, on folders under the test folder: exit codes, summary, `-WhatIf`, `-ResultPath`, running from another folder, tokens resolved in memory and missing tokens. |
+| `WinDSC.Common.Tests.ps1` | Secret lookup (environment, SecretManagement), in-memory token resolution, hiding of password and key values. |
+| `Convert-Tokens.Tests.ps1` | Token replacement, `-Values` priority, `-FailOnMissing`, JSON escaping, UTF-8 without BOM. |
 | `Ensure-Hosts.Tests.ps1` | Add, update, remove, idempotency and `-WhatIf`, run against a copy of a hosts file. |
 | `Ensure-Directory.Tests.ps1` | Folder create and remove, attributes, NTFS grant and revoke, results and `-WhatIf` (shares not covered). |
 | `Ensure-Certs.Tests.ps1` | Input validation, private-key file lookup, and a `-WhatIf` run on a throwaway PFX (nothing is imported). |
@@ -766,7 +805,6 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 
 - HTTPS certificate binding is not supported: `https` bindings are created without a certificate.
 - Bindings and NTFS rights not in the configuration are never removed. Resources are not fully declarative.
-- Only one service account per run.
 - No reboot handling: a feature that needs a restart is reported with a warning only.
 - `-WhatIf` cannot show the individual settings of a resource that does not exist yet.
 - Certificates are processed after websites.
@@ -776,8 +814,9 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 ## 14. Security considerations
 
 - **Run with the least exposure you can:** the scripts need local Administrator rights. Restrict who can edit the configuration repository and who can queue the pipeline, because a configuration change is effectively administrator code execution on every target server.
-- **Secrets on disk:** the pipeline's clean-up step deletes the token-resolved `MachineConfiguration.json` and the PFX files. If you run WinDSC by other means, do the same (see the wrapper in [10.3](#103-alternative-without-azure-devops)).
-- **Secrets on the command line:** pass the service account password with `WINDSC_SVC_ACCOUNT_PWD`, not `-SvcAccountPwd`.
+- **Secrets on disk:** tokens are resolved in memory, so the configuration file never holds secrets. The PFX files do: the pipeline's clean-up step deletes them. If you run WinDSC by other means, do the same (see the wrapper in [10.3](#103-alternative-without-azure-devops)). `Convert-Tokens.ps1` does write secrets into the file it resolves.
+- **Secrets on the command line:** pass passwords through environment variables or SecretManagement (`PasswordKey`), never as parameters. `-SvcAccountPwd` is deprecated.
+- **Secrets in logs:** passwords and the values of properties whose name ends in `password` or `key` (for example machine keys) are shown as `(hidden)`. Other token values, such as account names, are shown.
 - **Exportable private keys:** certificates are imported with the `Exportable` flag. Remove it unless you need to export keys.
 - **SMB defaults:** new shares grant `Everyone: Read` unless you revoke it.
 - **Destructive operations:** `Absent` directories are deleted recursively without any safety check, and disabled features are removed from disk with `-Remove`. Protect these through code review.
@@ -832,6 +871,7 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
         "ManagedPipelineMode": "Integrated",
         "Enable32BitAppOnWin64": false,
         "IdentityName": "#{SvcAccountDomain}#\\#{SvcAccountName}#",
+        "PasswordKey": "SvcAccountPwd",
         "AdvancedSettings": {
           "StartMode": "AlwaysRunning",
           "ProcessModel.idleTimeout": "00:00:00",

@@ -114,6 +114,43 @@ Describe 'Apply-DesiredStateConfiguration.ps1' {
         $run.ExitCode | Should -Be 1
     }
 
+    Context '#{Name}# tokens (review I3)' {
+
+        AfterEach {
+            Remove-Item Env:\WinDscTestDirToken -ErrorAction SilentlyContinue
+        }
+
+        It 'replaces tokens in memory and leaves the configuration file unchanged' {
+            $env:WinDscTestDirToken = $dirA   # inherited by the child process
+            $run = Invoke-Orchestrator (New-Block @([pscustomobject]@{ Path = '#{WinDscTestDirToken}#' }))
+
+            $run.ExitCode | Should -Be 0
+            Test-Path -LiteralPath $dirA | Should -BeTrue
+            Get-Content -LiteralPath (Join-Path $TestDrive 'config.json') -Raw | Should -Match ([regex]::Escape('#{WinDscTestDirToken}#'))
+            Get-Content -LiteralPath (Join-Path $TestDrive 'config.json') -Raw | Should -Not -Match ([regex]::Escape($dirA.Replace('\', '\\')))
+        }
+
+        It 'exits 1 and applies nothing when a token has no value' {
+            $blocks = New-Block @(
+                [pscustomobject]@{ Path = $dirA },
+                [pscustomobject]@{ Path = '#{WinDscTestDirToken}#' }
+            )
+            $run = Invoke-Orchestrator $blocks
+
+            $run.ExitCode | Should -Be 1
+            $run.Output | Should -Match 'WinDscTestDirToken'
+            Test-Path -LiteralPath $dirA | Should -BeFalse
+        }
+
+        It 'ignores tokens in blocks for other machines' {
+            $other = [pscustomobject]@{ TargetMachineNames = @('NOT-THIS-MACHINE'); Directories = @([pscustomobject]@{ Path = '#{WinDscTestDirToken}#' }) }
+            $run = Invoke-Orchestrator @($other, (New-Block @([pscustomobject]@{ Path = $dirA })))
+
+            $run.ExitCode | Should -Be 0
+            Test-Path -LiteralPath $dirA | Should -BeTrue
+        }
+    }
+
     It 'warns and exits 0 when no block targets this machine' {
         $block = [pscustomobject]@{ TargetMachineNames = @('NOT-THIS-MACHINE'); Directories = @([pscustomobject]@{ Path = $dirA }) }
         $run = Invoke-Orchestrator $block

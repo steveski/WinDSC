@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-    Shared helpers for the WinDSC scripts: per-resource results for the run summary.
+    Shared helpers for the WinDSC scripts: per-resource results for the run summary,
+    secrets and #{Token}# resolution, and IIS property compare-then-set.
 
 .DESCRIPTION
     Dot-sourced by Apply-DesiredStateConfiguration.ps1 and by every Ensure-*.ps1 script.
@@ -144,7 +145,10 @@ function Set-WinDSCIISProperty {
         return
     }
 
-    $shownValue = if ($Secret) { '(hidden)' } elseif ($Value -is [System.Collections.IDictionary] -or ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string])) { '(collection)' } else { "'$Value'" }
+    # Values of password and key properties are hidden even when -Secret is not given:
+    # they usually come from a token, and a token's value is often a secret.
+    $isSecret = $Secret -or ($Location['Name'] -match 'password|secret|key$')
+    $shownValue = if ($isSecret) { '(hidden)' } elseif ($Value -is [System.Collections.IDictionary] -or ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string])) { '(collection)' } else { "'$Value'" }
     $change = "Set $Description to $shownValue"
 
     if ($PSCmdlet.ShouldProcess($Description, "Set to $shownValue")) {
@@ -161,6 +165,84 @@ function Set-WinDSCIISProperty {
     } else {
         Add-WinDSCChange -Result $Result -Description $change
     }
+}
+
+# Reads a secret, or any other configuration value, by name. Looks in two places:
+#   1. an environment variable of that name (how Azure DevOps passes pipeline variables);
+#   2. the PowerShell SecretManagement module (Get-Secret), when it is installed and a
+#      vault is registered, for servers that are configured without a pipeline.
+# Returns $null when neither has it.
+function Get-WinDSCSecret {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Name
+    )
+
+    $value = [Environment]::GetEnvironmentVariable($Name)
+    if ($null -ne $value) { return $value }
+
+    if (Get-Command -Name Get-Secret -ErrorAction SilentlyContinue) {
+        try {
+            $secret = Get-Secret -Name $Name -AsPlainText -ErrorAction Stop
+            if ($null -ne $secret) { return [string]$secret }
+        } catch {
+            Write-Verbose "Get-Secret found no secret named '$Name'. $($_.Exception.Message)"
+        }
+    }
+
+    return $null
+}
+
+# Replaces #{Name}# tokens in every string of a parsed JSON configuration, in memory.
+# Objects and arrays are changed in place; the (possibly new) value is returned, so a
+# caller passing a plain string must use the result. Each token's value comes from
+# Get-WinDSCSecret. A token with no value is left as it is and its name is added to
+# $Missing, so the caller can stop before anything is applied.
+#
+# Because the values go into strings after the JSON has been parsed, a value can hold any
+# character, including the \ and " that broke the JSON when tokens were replaced in the
+# file (review B23), and no secret is ever written to disk.
+function Resolve-WinDSCToken {
+    [CmdletBinding()]
+    param (
+        [AllowNull()]
+        [object]$Value,
+
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [System.Collections.Generic.HashSet[string]]$Missing
+    )
+
+    if ($Value -is [string]) {
+        $evaluator = [System.Text.RegularExpressions.MatchEvaluator] {
+            param($match)
+            $tokenName = $match.Groups[1].Value.Trim()
+            $tokenValue = Get-WinDSCSecret -Name $tokenName
+            if ($null -eq $tokenValue) {
+                [void]$Missing.Add($tokenName)
+                return $match.Value
+            }
+            return $tokenValue
+        }
+        return [regex]::Replace($Value, '#\{(.*?)\}#', $evaluator)
+    }
+
+    if ($Value -is [array]) {
+        for ($i = 0; $i -lt $Value.Count; $i++) {
+            $Value[$i] = Resolve-WinDSCToken -Value $Value[$i] -Missing $Missing
+        }
+        return , $Value
+    }
+
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($property in $Value.PSObject.Properties) {
+            $property.Value = Resolve-WinDSCToken -Value $property.Value -Missing $Missing
+        }
+    }
+
+    return $Value
 }
 
 # Splits an IIS configuration path such as

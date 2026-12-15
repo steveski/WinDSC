@@ -7,6 +7,15 @@
     It scans a specified file (or all files in a folder matching a filter) for a specific token pattern
     (default: #{TokenName}#) and replaces it with the corresponding value from the pipeline's environment variables.
 
+    Apply-DesiredStateConfiguration.ps1 resolves the tokens in its configuration itself,
+    in memory, so the pipeline no longer runs this script. It is kept for other files,
+    and for configurations that must be resolved before they are copied to a server.
+    Note that it writes the values into the file, so a resolved file holds secrets.
+
+    In .json files each value is escaped for a JSON string, so a value holding \ or "
+    keeps the file valid. Files are read as UTF-8 and written as UTF-8 without a byte
+    order mark.
+
 .PARAMETER TargetPath
     The path to a specific file, or a folder to recursively scan.
 
@@ -18,6 +27,10 @@
 
 .PARAMETER Values
     Optional. A Hashtable of explicit Keys/Values to replace. If not provided, it auto-reads from $Env: variables.
+
+.PARAMETER NoJsonEscape
+    Insert values into .json files as they are, without JSON escaping. Only for a token
+    that stands for a JSON fragment rather than a string value.
 
 .PARAMETER FailOnMissing
     Fail (exit code 1) if any token has no value, and write no files at all.
@@ -45,8 +58,20 @@ param (
     [hashtable]$Values,
 
     [Parameter(Mandatory=$false)]
-    [switch]$FailOnMissing
+    [switch]$FailOnMissing,
+
+    [Parameter(Mandatory=$false)]
+    [switch]$NoJsonEscape
 )
+
+# Escapes a value for use inside a JSON string (between its quotes).
+function ConvertTo-JsonStringContent {
+    param ([string]$Text)
+    $quoted = ConvertTo-Json -InputObject $Text -Compress
+    return $quoted.Substring(1, $quoted.Length - 2)
+}
+
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
 
 # Expand the path
 $resolvedPath = Resolve-Path $TargetPath -ErrorAction Stop
@@ -71,7 +96,10 @@ $pendingWrites = @()
 $missingTokens = @()
 
 foreach ($file in $filesToScan) {
-    $content = Get-Content $file.FullName -Raw
+    # ReadAllText detects a byte order mark and otherwise reads UTF-8 (Get-Content in
+    # Windows PowerShell would read a file without one in the ANSI code page).
+    $content = [System.IO.File]::ReadAllText($file.FullName)
+    $escapeForJson = ($file.Extension -eq '.json') -and -not $NoJsonEscape
     $tokenMatches = [regex]::Matches($content, $pattern)
     
     if ($tokenMatches.Count -gt 0) {
@@ -95,7 +123,9 @@ foreach ($file in $filesToScan) {
             }
 
             if ($null -ne $replacementValue) {
-                # Perform the replacement
+                if ($escapeForJson) {
+                    $replacementValue = ConvertTo-JsonStringContent -Text ([string]$replacementValue)
+                }
                 $content = $content.Replace($match.Value, $replacementValue)
                 Write-Host "  -> Replaced: $tokenName" -ForegroundColor Green
                 $replacedCount++
@@ -118,7 +148,7 @@ if ($FailOnMissing -and $missingTokens.Count -gt 0) {
 }
 
 foreach ($write in $pendingWrites) {
-    # Save the file back with UTF8 encoding
-    $write.Content | Set-Content $write.File.FullName -Encoding UTF8
+    # UTF-8 without a byte order mark: other tools reading the file may not expect one.
+    [System.IO.File]::WriteAllText($write.File.FullName, $write.Content, $utf8NoBom)
     Write-Host "Saved changes to $($write.File.Name)" -ForegroundColor DarkGreen
 }

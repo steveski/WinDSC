@@ -7,16 +7,24 @@
     targeted for the current machine, and applies the settings for Directories,
     AppPools, and Websites using helper scripts.
 
+    #{Name}# tokens in the configuration blocks for this machine are replaced in memory,
+    after the JSON is read: from an environment variable called Name, or else from the
+    PowerShell SecretManagement module (Get-Secret -Name Name). The file is not changed,
+    so no secret is written to disk. If any token has no value, nothing is applied and
+    the script exits 1.
+
 .PARAMETER ConfigurationPath
     Path to the JSON configuration file. Defaults to '.\MachineConfiguration.json'.
 
 .PARAMETER SvcAccount
-    Service account (DOMAIN\user) applied to app pools whose IdentityName matches it.
+    Deprecated: give each app pool its own IdentityName and PasswordKey instead.
+    Service account (DOMAIN\user) for app pools whose IdentityName matches it and that
+    have no PasswordKey.
 
 .PARAMETER SvcAccountPwd
-    Password for SvcAccount. Prefer the WINDSC_SVC_ACCOUNT_PWD environment variable instead:
-    a password passed on the command line is visible to other processes and to
-    command-line auditing. The parameter, when given, takes precedence.
+    Deprecated, with -SvcAccount. Password for SvcAccount. Prefer the
+    WINDSC_SVC_ACCOUNT_PWD environment variable: a password passed on the command line
+    is visible to other processes and to command-line auditing.
 
 .PARAMETER ResultPath
     Optional path of a JSON file to write the run's results to, for example a pipeline
@@ -31,15 +39,18 @@
 
 .NOTES
     Exit code: 0 when every resource was applied (or is already in the desired state),
-    1 when the configuration could not be read or any resource failed. A failure in one
+    1 when the configuration could not be read, a token has no value, or any resource
+    failed. A failure in one
     resource does not stop the others; they are all listed in the summary.
 
 .EXAMPLE
     .\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath ".\MyConfig.json"
 
 .EXAMPLE
-    $env:WINDSC_SVC_ACCOUNT_PWD = '<password>'
-    .\Apply-DesiredStateConfiguration.ps1 -SvcAccount 'DOMAIN\svc-app'
+    $env:SvcAppPwd = '<password>'
+    .\Apply-DesiredStateConfiguration.ps1
+    An app pool with "IdentityName": "DOMAIN\\svc-app" and "PasswordKey": "SvcAppPwd"
+    runs as DOMAIN\svc-app.
 
 .EXAMPLE
     .\Apply-DesiredStateConfiguration.ps1 -WhatIf
@@ -63,17 +74,19 @@ param (
 )
 
 function Show-Usage {
-    Write-Host "Usage: .\Apply-DesiredStateConfiguration.ps1 [-ConfigurationPath <path>] [-SvcAccount <DOMAIN\user>] [-ResultPath <file>] [-WhatIf] [-Help]"
+    Write-Host "Usage: .\Apply-DesiredStateConfiguration.ps1 [-ConfigurationPath <path>] [-ResultPath <file>] [-WhatIf] [-Help]"
     Write-Host ""
     Write-Host "Parameters:"
     Write-Host "  -ConfigurationPath  Path to the JSON configuration file. Default: .\MachineConfiguration.json"
-    Write-Host "  -SvcAccount         Service account for app pools whose IdentityName matches."
-    Write-Host "                      Its password is read from `$env:WINDSC_SVC_ACCOUNT_PWD."
+    Write-Host "  -SvcAccount         Deprecated: use IdentityName and PasswordKey on each app pool."
     Write-Host "  -ResultPath         Also write the results to this JSON file."
     Write-Host "  -WhatIf             Show what would change, without changing anything."
     Write-Host "  -Help               Show this usage message."
     Write-Host ""
-    Write-Host "Exit code: 0 = success, 1 = configuration unreadable or a resource failed."
+    Write-Host "#{Name}# tokens are read from the environment variable Name, or from Get-Secret."
+    Write-Host ""
+    Write-Host "Exit code: 0 = success, 1 = configuration unreadable, a token without a value,"
+    Write-Host "           or a resource failed."
     Write-Host ""
     Write-Host "Examples:"
     Write-Host "  .\Apply-DesiredStateConfiguration.ps1"
@@ -102,7 +115,9 @@ if (-not (Test-Path $ConfigurationPath)) {
 }
 
 try {
-    $jsonContent = Get-Content -Path $ConfigurationPath -Raw
+    # UTF8: without it Windows PowerShell reads a file that has no byte order mark in
+    # the ANSI code page, and mangles any non-ASCII character.
+    $jsonContent = Get-Content -Path $ConfigurationPath -Raw -Encoding UTF8
     $configData = $jsonContent | ConvertFrom-Json
 } catch {
     Write-Error "Failed to parse JSON configuration file: $_"
@@ -138,6 +153,21 @@ function Invoke-WinDSCStep {
 
 $currentMachine = $env:COMPUTERNAME
 Write-Host "Running configuration for machine: $currentMachine" -ForegroundColor Cyan
+
+# Replace #{Name}# tokens, in memory, in the blocks for this machine only: tokens in
+# other machines' blocks may have no value here, and are not needed. Every token must
+# have a value before anything is applied.
+$missingTokens = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($configBlock in @($configData)) {
+    if ($configBlock.TargetMachineNames -contains $currentMachine) {
+        [void](Resolve-WinDSCToken -Value $configBlock -Missing $missingTokens)
+    }
+}
+if ($missingTokens.Count -gt 0) {
+    $names = @($missingTokens | Sort-Object)
+    Write-Error ("{0} token(s) in {1} have no value, so nothing was applied: {2}. Set an environment variable of that name (in Azure DevOps, map secret variables in the step's env: block), or add a SecretManagement secret." -f $names.Count, $ConfigurationPath, ($names -join ', ')) -ErrorAction Continue
+    exit 1
+}
 if ($WhatIfPreference) {
     Write-Host "WhatIf: nothing will be changed." -ForegroundColor Yellow
 }

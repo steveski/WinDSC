@@ -58,7 +58,7 @@ Describe 'Ensure-Certs.ps1' {
             $config = @([pscustomobject]@{ SecureFile = 'present.pfx'; PasswordKey = 'WinDscTestPfxPassword'; ManageForAccount = 'Computer' })
 
             $warnings = & $script -CertificateFolder $certFolder -Config $config 3>&1 6>$null
-            ($warnings -join "`n") | Should -Match "Failed to resolve password variable 'WinDscTestPfxPassword'"
+            ($warnings -join "`n") | Should -Match "No password found for present\.pfx.*'WinDscTestPfxPassword'"
         }
 
         It 'warns when required fields are missing' {
