@@ -80,11 +80,12 @@ Despite the name, WinDSC does **not** use the PowerShell Desired State Configura
 | `Ensure-Certs.ps1` | Imports PFX certificates and grants private-key access, or removes certificates by thumbprint. |
 | `WinDSC.Common.ps1` | Shared helpers used by all the scripts: per-resource results for the run summary, secret lookup and token resolution, and setting an IIS property only when it differs. Must be deployed with the other scripts. |
 | `WinDSC.Validation.ps1` | Validates a configuration before it is applied (see [4.4](#44-validation-before-anything-is-applied)). Must be deployed with the other scripts. |
+| `WinDSC.Export.ps1` | Helpers for `Export-IISConfiguration.ps1`. Not used when applying a configuration. |
 | `MachineConfiguration.schema.json` | JSON Schema of the configuration file. Gives completion and checks in editors, and is read by the validation. Must be deployed with the scripts. |
 | `Test-MachineConfiguration.ps1` | Checks a configuration file without applying it, for the build or after editing. |
 | `.vscode\settings.json` | Links the schema to `MachineConfiguration*.json` and `Config\*.json` in Visual Studio Code. |
 | `Convert-Tokens.ps1` | Optional. Replaces `#{Token}#` placeholders **in a file** (or a folder of files). The orchestrator does not need it; see [7.2](#72-convert-tokensps1). |
-| `Export-IISConfiguration.ps1` | Reads an existing IIS site, its applications and its pools, and writes them out as text or as JSON in roughly the WinDSC schema. |
+| `Export-IISConfiguration.ps1` | Reads an existing IIS site, its applications and its pools, and writes them out as text, or as a WinDSC configuration that can be applied to another server (see [section 11](#11-exporting-an-existing-iis-site)). Uses `WinDSC.Export.ps1`. |
 | `Apply-DesiredStateConfiguration.yml` | Azure DevOps YAML pipeline that packages the scripts, deploys them to an environment of registered VMs, downloads certificates and runs the orchestrator. |
 | `MachineConfiguration.json` | Sample configuration covering every resource type. |
 | `tests\` | Automated tests (Pester 5) and the runner `tests\Invoke-Tests.ps1`. See [12.4](#124-running-the-automated-tests). |
@@ -492,7 +493,7 @@ If the certificate is not in the store, the site is reported as `Failed` (under 
 **Site `AdvancedSettings` key rules**
 
 1. The first letter is lowercased.
-2. `PhysicalPathCredential…` is rewritten to `virtualDirectoryDefaults.physicalPathCredential…`, and `PreloadEnabled` to `applicationDefaults.preloadEnabled`.
+2. `PhysicalPathCredential…` is rewritten to `virtualDirectoryDefaults.physicalPathCredential…`, and, for a site, `PreloadEnabled` to `applicationDefaults.preloadEnabled`. In an application's `AdvancedSettings`, `PreloadEnabled` sets the application's own `preloadEnabled`.
 3. A key **without** `/` is applied with `Set-ItemProperty IIS:\Sites\<SiteName>`. Examples: `logFile.directory`, `logFile.logFormat`, `limits.connectionTimeout`, `serverAutoStart`.
 4. A key **with** `/` is a configuration path applied **at the site's location** (`Set-WebConfigurationProperty -PSPath IIS:\ -Location <SiteName>`). It is split at the later of the last `.` or the last `/`:
 
@@ -823,9 +824,10 @@ finally {
 
 ### 10.5 Onboarding an existing server
 
-1. Run `Export-IISConfiguration.ps1 -SiteName <site> -AsJson -OutputFile site.json` (see [section 11](#11-exporting-an-existing-iis-site)).
-2. Translate the output into the WinDSC schema by hand. Keep only the settings you actually want to manage, and convert `BindingInformation` into `Protocol`/`Port`/`HostHeader`.
-3. Run WinDSC against a non-production copy of the server first and compare.
+1. Run `Export-IISConfiguration.ps1 -SiteName <site> -AsJson -OutputFile site.json` for each site (see [section 11](#11-exporting-an-existing-iis-site)), and act on its warnings.
+2. Merge the blocks into your configuration file: set `TargetMachineNames`, replace paths and host names that differ by environment with tokens, and remove settings you do not want to manage.
+3. Store the passwords the export names as secrets.
+4. Run `Test-MachineConfiguration.ps1`, then apply with `-WhatIf` to the exported server: it should report no changes. Then apply to a non-production server and compare.
 
 ---
 
@@ -837,16 +839,33 @@ finally {
 .\Export-IISConfiguration.ps1 -SiteName "Site1" -AsJson -OutputFile C:\temp\site1.json
 ```
 
-The export covers the site, its first-level applications and the app pools they use.
+With `-AsJson` the output is a **configuration that can be applied**: an array with one block whose `TargetMachineNames` is this server, holding:
 
-**Passwords are not exported.** Every setting whose name ends in `password`, such as an app pool's `processModel.password` (which IIS returns decrypted), is replaced by a token named after where it was found, for example `#{Pool1_AdvancedSettings_processModel_password}#`. The script lists these tokens at the end. Store the real values as secrets under those names (see [section 7](#7-token-substitution)), or replace the setting with the pool's `IdentityName` and `PasswordKey`. With `-OutputFile`, the export is written only to the file, not to the console, so it does not end up in transcripts or pipeline logs.
+| Exported | As |
+|---|---|
+| The site | `SiteName`, `ContentPath` and `AppPool` (from the root application), `Bindings` as `Protocol`, `Port`, `HostHeader`, `IPAddress`, and for https `SslFlags`, `CertificateThumbprint` and `CertificateStore` |
+| Failed request tracing | `FailedRequestTracing` |
+| Site settings | `AdvancedSettings`, e.g. `logFile.directory`, `limits.maxBandwidth`. The root application's settings become `applicationDefaults.*` and the root virtual directory's (e.g. a connect-as user) `virtualDirectoryDefaults.*`, the only places the configuration has for them. |
+| Virtual directories | `VirtualDirectories` of the site and of each application (`Name`, `PhysicalPath`) |
+| Applications | `WebApps`, nested ones too (`Name` such as `api/v2`), parents first, each with `ContentPath`, `AppPool` and `AdvancedSettings` |
+| App pools used by the site and its applications | `IISAppPools` with `ManagedRuntimeVersion`, `ManagedPipelineMode`, `Enable32BitAppOnWin64`, `IdentityName` (and `PasswordKey`) and `AdvancedSettings`, e.g. `processModel.idleTimeout`, `recycling.periodicRestart.schedule` |
 
-Treat the output as **a starting point, not a ready-to-apply configuration**:
+Only settings that differ from the IIS default are exported, so the file lists what was changed on the server. Without `-AsJson`, the same entries are written as text with every setting, defaults included, for reading.
 
-- Bindings are exported as `BindingInformation` (`IP:Port:Host`), not in the `Protocol/Port/HostHeader` form that `Ensure-Website.ps1` reads.
-- `AdvancedSettings` contains every attribute, including defaults and read-only values. Remove everything you do not intend to manage.
-- Virtual directories, nested applications more than one level deep, and authentication and other `system.webServer` sections are not exported.
-- Other sensitive values, such as user names or connection strings in settings, are exported as they are. Review the file before committing it.
+The script checks the export against the schema and the configuration rules (as `Test-MachineConfiguration.ps1` does) and warns about any problem. It also warns about anything it left out:
+
+- bindings that are not `IP:Port:Host`, such as `net.tcp`;
+- virtual directory settings other than the physical path, such as a connect-as user on a virtual directory below the root;
+- web.config sections of the site or its applications (`system.webServer/...`, `system.web/...`, such as authentication) are **not** exported and not warned about. Add them by hand as `AdvancedSettings` configuration paths;
+- settings set in `applicationPoolDefaults` or `siteDefaults` rather than on the pool or site are treated as defaults and not exported.
+
+**Passwords are not exported.** An app pool that runs as an account gets `IdentityName` and a `PasswordKey` named `<pool>_password`. Every other setting whose name ends in `password`, such as a connect-as password, is replaced by a token named after where it was found, for example `#{Site1_AdvancedSettings_virtualDirectoryDefaults_password}#`. The script lists these names at the end. Store the real values as secrets under those names (see [section 7](#7-token-substitution)). With `-OutputFile`, the export is written only to the file, not to the console, so it does not end up in transcripts or pipeline logs.
+
+Before committing the file:
+
+- Replace values that differ between servers or environments (paths, host names, certificate thumbprints, user names) with tokens, and set `TargetMachineNames`.
+- Other sensitive values, such as user names, are exported as they are. Review the file.
+- Applied to the server it was exported from, with `-WhatIf`, the configuration should report no changes.
 
 ---
 
@@ -900,6 +919,7 @@ The repository includes automated tests for the **scripts**, not for your config
 | `Ensure-Server-Features.Tests.ps1` | Install and uninstall with the ServerManager cmdlets mocked; feature files kept unless `RemoveFeatureFiles` is set. |
 | `Ensure-Certs.Tests.ps1` | Input validation, private-key file lookup, and a `-WhatIf` run on a throwaway PFX (nothing is imported). |
 | `Ensure-AppPool.Tests.ps1`, `Ensure-Website.Tests.ps1` | App pool and site logic, results and `-WhatIf`, with IIS cmdlets mocked: bindings by IP address, `SslFlags`, certificates by thumbprint or subject, `RemoveUnlistedBindings`, virtual directories. |
+| `WinDSC.Export.Tests.ps1` | The export, on objects shaped like IIS configuration: defaults left out, bindings, pools and identities, nested applications and virtual directories, and an end-to-end run of `Export-IISConfiguration.ps1` whose output passes the configuration checks, with no passwords in the file or on the console. |
 
 Run them with Windows PowerShell 5.1:
 

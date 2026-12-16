@@ -377,6 +377,22 @@ function ConvertFrom-WinDSCBindingInformation {
     }
 }
 
+# Converts an sslFlags value (a number, or names such as "Sni" as IIS sometimes
+# returns them) to a number: 1 = SNI, 2 = central certificate store.
+function ConvertTo-WinDSCSslFlagValue {
+    param ([object]$Value)
+
+    if ($null -eq $Value -or "$Value" -eq '') { return 0 }
+    $number = 0
+    if ([int]::TryParse("$Value", [ref]$number)) { return $number }
+    $names = @{ none = 0; sni = 1; centralcertstore = 2; disablehttp2 = 4; disableocspstp = 8; disablequic = 16; disabletls13overtcp = 32; disablelegacytls = 64 }
+    $total = 0
+    foreach ($name in "$Value" -split '[,\s]+') {
+        if ($name -and $names.ContainsKey($name.ToLowerInvariant())) { $total = $total -bor $names[$name.ToLowerInvariant()] }
+    }
+    $total
+}
+
 # Key storage flags for importing a PFX. The private key is exportable only when asked
 # for (review V5): an exportable key can be copied off the server by anyone who can
 # read it, while a non-exportable one can only be used where it is.

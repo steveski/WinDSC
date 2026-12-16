@@ -382,6 +382,17 @@ Describe 'Ensure-Website.ps1' {
 
             Should -Invoke Set-ItemProperty -Times 1 -Exactly -ParameterFilter { $Name -eq 'applicationDefaults.preloadEnabled' }
         }
+
+        It 'sets an application''s own preloadEnabled, as the export writes it (review B25)' {
+            Mock Test-Path { $true } -ParameterFilter { "$Path" -like 'IIS:*' }
+            Mock Get-Item { [pscustomobject]@{ physicalPath = (Join-Path $TestDrive 'api'); applicationPool = 'Pool1' } } -ParameterFilter { "$Path" -like 'IIS:\Sites\Site1/api' }
+            Mock Get-Item { [pscustomobject]@{ physicalPath = (Join-Path $TestDrive 'site1'); applicationPool = 'Pool1' } } -ParameterFilter { "$Path" -eq 'IIS:\Sites\Site1' }
+            $app = [pscustomobject]@{ Name = 'api'; ContentPath = (Join-Path $TestDrive 'api'); AppPool = 'Pool1'; AdvancedSettings = [pscustomobject]@{ preloadEnabled = $true } }
+            & $script -Config (New-SiteConfig -Extra @{ WebApps = @($app) })
+
+            Should -Invoke Set-ItemProperty -Times 1 -Exactly -ParameterFilter { $Path -eq 'IIS:\Sites\Site1/api' -and $Name -eq 'preloadEnabled' }
+            Should -Invoke Set-ItemProperty -Times 0 -Exactly -ParameterFilter { $Name -eq 'applicationDefaults.preloadEnabled' }
+        }
     }
 
     Context 'server-wide settings' {

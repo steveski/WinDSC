@@ -26,7 +26,11 @@ function Invoke-AdvancedSettingList {
         [object]$Settings,
         [string]$ItemPath,
         [string]$ConfigLocation,
-        [string]$Label
+        [string]$Label,
+
+        # The settings are a site's: PreloadEnabled is the site's applicationDefaults.
+        # An application has its own preloadEnabled (review B25).
+        [switch]$Site
     )
 
     foreach ($adv in @($Settings)) {
@@ -46,7 +50,7 @@ function Invoke-AdvancedSettingList {
             # Some common "website" properties actually live under virtualDirectoryDefaults or applicationDefaults
             if ($propName -match "^physicalPathCredential") {
                 $propName = "virtualDirectoryDefaults.$propName"
-            } elseif ($propName -match "^preloadEnabled") {
+            } elseif ($Site -and $propName -match "^preloadEnabled") {
                 $propName = "applicationDefaults.$propName"
             }
 
@@ -84,22 +88,6 @@ function Invoke-MachineKeyList {
         $location = @{ PSPath = "IIS:\"; Location = $ConfigLocation; Filter = $entry.Section; Name = $entry.Property }
         Set-WinDSCIISProperty -Result $Result -Location $location -Value $entry.Value -Description "machine key $($entry.Property) on '$ConfigLocation'" -Secret
     }
-}
-
-# Converts an sslFlags value (a number, or names such as "Sni" as IIS sometimes
-# returns them) to a number: 1 = SNI, 2 = central certificate store.
-function ConvertTo-SslFlagValue {
-    param ([object]$Value)
-
-    if ($null -eq $Value -or "$Value" -eq '') { return 0 }
-    $number = 0
-    if ([int]::TryParse("$Value", [ref]$number)) { return $number }
-    $names = @{ none = 0; sni = 1; centralcertstore = 2; disablehttp2 = 4; disableocspstp = 8; disablequic = 16; disabletls13overtcp = 32; disablelegacytls = 64 }
-    $total = 0
-    foreach ($name in "$Value" -split '[,\s]+') {
-        if ($name -and $names.ContainsKey($name.ToLowerInvariant())) { $total = $total -bor $names[$name.ToLowerInvariant()] }
-    }
-    $total
 }
 
 # The site's bindings, each with its key (Get-WinDSCBindingKey) and a label for messages.
@@ -430,8 +418,8 @@ foreach ($binding in @($Config.Bindings)) {
             New-WebBinding @newBindingParams
         }
         Add-WinDSCChange -Result $result -Description $description
-    } elseif ($null -ne $binding.SslFlags -and (ConvertTo-SslFlagValue $current.sslFlags) -ne [int]$binding.SslFlags) {
-        $description = "Set sslFlags of binding {0} from {1} to {2}" -f $label, (ConvertTo-SslFlagValue $current.sslFlags), [int]$binding.SslFlags
+    } elseif ($null -ne $binding.SslFlags -and (ConvertTo-WinDSCSslFlagValue $current.sslFlags) -ne [int]$binding.SslFlags) {
+        $description = "Set sslFlags of binding {0} from {1} to {2}" -f $label, (ConvertTo-WinDSCSslFlagValue $current.sslFlags), [int]$binding.SslFlags
         if ($PSCmdlet.ShouldProcess($siteName, $description)) {
             Set-WebBinding -Name $siteName -BindingInformation $current.bindingInformation -PropertyName sslFlags -Value ([int]$binding.SslFlags)
         }
@@ -480,7 +468,7 @@ if ($Config.FailedRequestTracing) {
 
 # 4 Advanced Settings
 if ($Config.AdvancedSettings) {
-    Invoke-AdvancedSettingList -Result $result -Settings $Config.AdvancedSettings -ItemPath $sitePath -ConfigLocation $siteName -Label "site '$siteName'"
+    Invoke-AdvancedSettingList -Result $result -Settings $Config.AdvancedSettings -ItemPath $sitePath -ConfigLocation $siteName -Label "site '$siteName'" -Site
 }
 
 # 5 Machine Keys

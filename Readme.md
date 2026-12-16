@@ -40,14 +40,14 @@ Or pass a specific JSON environment file:
 
 ## Exporting Existing Configurations
 
-If you need to extract the current active state of an IIS Website on a server and convert it back into the JSON schema format used by this engine, use the included metadata exporter:
+To bring an existing IIS website under WinDSC, export it as a configuration: the site, its bindings, virtual directories and applications (nested ones too), and their app pools, with only the settings that differ from the IIS defaults. Passwords are replaced by secret names, and the export is checked against the schema:
 
 ```powershell
 # Open an Elevated PowerShell prompt
 .\Export-IISConfiguration.ps1 -SiteName "Site1" -AsJson -OutputFile "C:\ExportedSite.json"
 ```
 
-Omit the `-AsJson` flag to generate a raw, readable text dump instead.
+Omit the `-AsJson` flag to generate a readable text dump, defaults included, instead. See the user guide, section 11, for what is and is not exported.
 
 ---
 

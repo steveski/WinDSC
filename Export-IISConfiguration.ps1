@@ -1,31 +1,54 @@
 <#
 .SYNOPSIS
-    Exports IIS Website, WebApplication, and AppPool settings to screen, file, or JSON.
+    Exports an IIS website, its applications and their app pools as WinDSC configuration.
 
 .DESCRIPTION
-    This script reads deep IIS configuration properties for a designated Website, 
-    its nested Web Applications, and their assigned Application Pools.
-    
-    It supports two modes:
-    1. Raw Text Output: Dumps every single property found on the IIS COM Objects to screen and text file.
-    2. JSON Export (-AsJson): Exports the configuration formatted into the MachineConfiguration.json schema pattern.
+    Reads a site from IIS and writes it in the MachineConfiguration.json format, so that
+    the output can be applied to another server (review B25):
+
+    - IISAppPools: the site's and its applications' pools, with ManagedRuntimeVersion,
+      ManagedPipelineMode, Enable32BitAppOnWin64, IdentityName (and PasswordKey for an
+      account) and AdvancedSettings.
+    - IISWebSites: the site with ContentPath, AppPool, Bindings (Protocol, Port,
+      HostHeader, IPAddress, and for https SslFlags, CertificateThumbprint and
+      CertificateStore), FailedRequestTracing, VirtualDirectories, AdvancedSettings and
+      WebApps (nested applications too, parents first, each with its own virtual
+      directories).
+
+    Settings left at their IIS default are not exported, so the output lists only what
+    was changed. Settings are written as AdvancedSettings keys such as
+    "processModel.idleTimeout" and "recycling.periodicRestart.schedule".
+
+    With -AsJson the output is a configuration file: an array with one block for this
+    server, checked against MachineConfiguration.schema.json before it is written.
+    Without it, the same entries are written as text, with every setting, defaults
+    included, for reading.
+
+    Not exported: site and application web.config sections (system.webServer/...,
+    system.web/...), settings that come from applicationPoolDefaults or siteDefaults,
+    virtual directory settings other than the physical path, and bindings that are not
+    ip:port:host (such as net.tcp). Warnings name what was left out.
 
 .PARAMETER SiteName
-    The name of the IIS Website to export (e.g., "Site1").
-    
+    The name of the IIS website to export (e.g. "Site1").
+
 .PARAMETER OutputFile
-    Optional. The path to save the raw text dump or the JSON file. 
-    (e.g., "C:\temp\Site1-Export.txt" or "C:\temp\Site1.json")
+    Optional. The file to write the export to (e.g. "C:\temp\Site1.json").
 
 .PARAMETER AsJson
-    Switch. If provided, exports the configuration as a structured JSON object mimicking MachineConfiguration.json.
+    Writes a MachineConfiguration.json configuration instead of text.
 
 .NOTES
-    Passwords (any setting whose name ends in "password", such as an app pool's
-    processModel.password, which IIS returns decrypted) are replaced by #{Token}#
-    placeholders, e.g. #{Pool1_processModel_password}#, and listed at the end. Store
-    the real values as secrets under those names (see docs/USER_GUIDE.md section 7).
+    Passwords are not exported. Settings whose name ends in "password" (such as a
+    virtual directory's connect-as password) are replaced by #{Token}# placeholders,
+    e.g. #{Site1_AdvancedSettings_virtualDirectoryDefaults_password}#, and an app pool
+    that runs as an account gets a PasswordKey, e.g. Pool1_password. The names are
+    listed at the end: store the passwords as secrets under them before applying the
+    configuration (see docs/USER_GUIDE.md section 7).
     With -OutputFile the export is written only to the file, not to the console.
+
+.EXAMPLE
+    .\Export-IISConfiguration.ps1 -SiteName Site1 -AsJson -OutputFile C:\temp\Site1.json
 #>
 [CmdletBinding()]
 param (
@@ -45,232 +68,84 @@ if (-not (Get-Module -Name WebAdministration -ListAvailable)) {
 }
 Import-Module WebAdministration
 . (Join-Path $PSScriptRoot 'WinDSC.Common.ps1')
+. (Join-Path $PSScriptRoot 'WinDSC.Export.ps1')
+. (Join-Path $PSScriptRoot 'WinDSC.Validation.ps1')
 
 if (-not (Test-Path "IIS:\Sites\$SiteName")) {
     Write-Error "Website '$SiteName' does not exist in IIS."
     return
 }
 
-# --- Helper: Recursively extract ConfigurationElement properties into a Hashtable ---
-function Get-DeepConfigurationAsHash {
-    param ([object]$ConfigElement)
-    
-    $hash = @{}
-    
-    if ($null -eq $ConfigElement) { return $null }
+# The text output shows every setting; the configuration only the changed ones.
+$includeDefaults = -not $AsJson
+$warnings = New-Object System.Collections.Generic.List[string]
+$secretNames = New-Object System.Collections.Generic.List[string]
 
-    # Handle native types immediately
-    if ($ConfigElement -is [string] -or $ConfigElement -is [int] -or $ConfigElement -is [bool]) {
-        return $ConfigElement
+# --- 1. The site, its applications and virtual directories ---
+Write-Verbose "Reading website $SiteName"
+$siteElement = Get-ItemProperty "IIS:\Sites\$SiteName"
+$site = ConvertTo-WinDSCExportSite -Element $siteElement -IncludeDefaults:$includeDefaults -Warnings $warnings
+
+# --- 2. Their app pools ---
+$poolNames = @()
+foreach ($poolName in @($site.AppPool) + @($site.WebApps | ForEach-Object { $_.AppPool })) {
+    if ($poolName -and $poolNames -notcontains $poolName) { $poolNames += $poolName }
+}
+
+$pools = @()
+foreach ($poolName in $poolNames) {
+    if (-not (Test-Path "IIS:\AppPools\$poolName")) {
+        $warnings.Add("App pool '$poolName' does not exist; it is not exported.")
+        continue
     }
-
-    # If it's a ConfigurationElement, it has Attributes and ChildElements (and sometimes Collections)
-    if ($ConfigElement.GetType().Name -eq 'ConfigurationElement' -or $ConfigElement.GetType().Name -match 'ConfigurationSection') {
-        
-        # 1. Grab Attributes
-        if ($ConfigElement.Attributes) {
-            foreach ($attr in $ConfigElement.Attributes) {
-                # Skip internal PS-specific metadata properties if possible, but keep raw IIS ones
-                if ($attr.Name -match "^PS") { continue }
-                $val = $attr.Value
-                if ($null -ne $val) {
-                    $hash[$attr.Name] = $val
-                }
-            }
-        }
-
-        # 2. Grab Child Elements recursively
-        if ($ConfigElement.ChildElements) {
-            foreach ($child in $ConfigElement.ChildElements) {
-                if ($child.ItemXPath) {
-                    $childName = $child.ElementTagName
-                    $childHash = Get-DeepConfigurationAsHash -ConfigElement $child
-                    if ($childHash.Count -gt 0) {
-                        $hash[$childName] = $childHash
-                    }
-                }
-            }
-        }
-        
-        # 3. Handle Collections (like recycling schedules)
-        if ($ConfigElement.Collection) {
-            $colArray = @()
-            foreach ($item in $ConfigElement.Collection) {
-                $itemHash = Get-DeepConfigurationAsHash -ConfigElement $item
-                if ($itemHash -and $itemHash.Count -gt 0) {
-                    $colArray += $itemHash
-                }
-            }
-            if ($colArray.Count -gt 0) {
-                if ($hash.Count -eq 0) {
-                    return $colArray
-                } else {
-                    $hash["Collection"] = $colArray
-                }
-            }
-        }
-    } else {
-        # Fallback for standard PSObjects
-        foreach ($prop in $ConfigElement.PSObject.Properties) {
-            if ($prop.Name -match "^PS|ItemXPath|Attributes|ChildElements|ElementTagName|Methods|Schema") { continue }
-            $val = $prop.Value
-            if ($val -is [Microsoft.IIs.PowerShell.Framework.ConfigurationElement]) {
-                $hash[$prop.Name] = Get-DeepConfigurationAsHash -ConfigElement $val
-            } else {
-                if ($null -ne $val) { $hash[$prop.Name] = $val }
-            }
-        }
-    }
-    
-    return $hash
+    Write-Verbose "Reading app pool $poolName"
+    $pools += ConvertTo-WinDSCExportAppPool -Element (Get-ItemProperty "IIS:\AppPools\$poolName") -IncludeDefaults:$includeDefaults -SecretNames $secretNames
 }
 
-function Get-AppPoolInfo ($PoolName) {
-    if (-not (Test-Path "IIS:\AppPools\$PoolName")) { return $null }
-    
-    $poolObj = Get-ItemProperty "IIS:\AppPools\$PoolName"
-    $poolHash = Get-DeepConfigurationAsHash -ConfigElement $poolObj
-    
-    # Restructure for JSON schema if needed
-    $formatted = @{
-        Name = $PoolName
-        ManagedRuntimeVersion = $poolObj.managedRuntimeVersion
-        ManagedPipelineMode = $poolObj.managedPipelineMode
-        AdvancedSettings = $poolHash
-    }
-    
-    # Remove top level dupes from AdvancedSettings to keep it clean
-    $formatted.AdvancedSettings.Remove("name")
-    $formatted.AdvancedSettings.Remove("managedRuntimeVersion")
-    $formatted.AdvancedSettings.Remove("managedPipelineMode")
-    
-    return [pscustomobject]$formatted
-}
-
-
-# --- 1. Gather Site Information ---
-Write-Verbose "Gathering data for Website: $SiteName"
-$siteObj = Get-ItemProperty "IIS:\Sites\$SiteName"
-$siteHash = Get-DeepConfigurationAsHash -ConfigElement $siteObj
-
-$bindingsArray = @()
-foreach ($b in $siteObj.bindings.Collection) {
-    $bindingsArray += @{
-        Protocol = $b.protocol
-        BindingInformation = $b.bindingInformation
-    }
-}
-
-$siteFormatted = @{
-    SiteName = $SiteName
-    ContentPath = $siteObj.physicalPath
-    AppPool = $siteObj.applicationPool
-    Bindings = $bindingsArray
-    AdvancedSettings = $siteHash
-}
-$siteFormatted.AdvancedSettings.Remove("name")
-$siteFormatted.AdvancedSettings.Remove("physicalPath")
-$siteFormatted.AdvancedSettings.Remove("applicationPool")
-$siteFormatted.AdvancedSettings.Remove("bindings")
-$siteFormatted.AdvancedSettings.Remove("Collection")
-
-
-# --- 2. Gather Nested WebApplications ---
-$webAppsPath = "IIS:\Sites\$SiteName"
-$webApps = Get-ChildItem $webAppsPath | Where-Object { $_.NodeType -eq "application" }
-
-$appsArray = @()
-foreach ($app in $webApps) {
-    $appName = $app.Name
-    $appObj = Get-ItemProperty "$webAppsPath\$appName"
-    $appHash = Get-DeepConfigurationAsHash -ConfigElement $appObj
-    
-    $appFormatted = @{
-        Name = $appName
-        ContentPath = $appObj.physicalPath
-        AppPool = $appObj.applicationPool
-        AdvancedSettings = $appHash
-    }
-    $appFormatted.AdvancedSettings.Remove("path")
-    $appFormatted.AdvancedSettings.Remove("physicalPath")
-    $appFormatted.AdvancedSettings.Remove("applicationPool")
-    $appFormatted.AdvancedSettings.Remove("Collection")
-    
-    $appsArray += [pscustomobject]$appFormatted
-}
-
-if ($appsArray.Count -gt 0) {
-    $siteFormatted["WebApps"] = $appsArray
-}
-
-
-# --- 3. Gather Associated AppPools ---
-$associatedPools = @()
-if ($siteFormatted.AppPool) { $associatedPools += $siteFormatted.AppPool }
-foreach ($app in $appsArray) {
-    if ($app.AppPool -and $associatedPools -notcontains $app.AppPool) {
-         $associatedPools += $app.AppPool
-    }
-}
-
-$poolsArray = @()
-foreach ($p in $associatedPools) {
-    $pInfo = Get-AppPoolInfo -PoolName $p
-    if ($pInfo) { $poolsArray += $pInfo }
-}
-
-
-# --- Replace passwords by tokens (review V10) ---
-$redacted = New-Object System.Collections.Generic.List[string]
+# --- 3. Replace passwords by tokens (review V10) ---
 # Applications first, under their own names; the site then holds the redacted copies.
-$appsArray = @($appsArray | ForEach-Object { Hide-WinDSCExportSecret -Value $_ -Prefix "${SiteName}_$($_.Name)" -Redacted $redacted })
-if ($appsArray.Count -gt 0) { $siteFormatted["WebApps"] = $appsArray }
-$siteFormatted = Hide-WinDSCExportSecret -Value $siteFormatted -Prefix $SiteName -Redacted $redacted
-$poolsArray = @($poolsArray | ForEach-Object { Hide-WinDSCExportSecret -Value $_ -Prefix $_.Name -Redacted $redacted })
-
-# The console (and with it transcripts and pipeline logs) gets the export only when it
-# is not written to a file.
-function Write-Export {
-    param ([string]$Text, [string]$Kind, [string]$Path)
-    if ($Path) {
-        $Text | Out-File -FilePath $Path -Encoding utf8
-        Write-Host "$Kind exported to $Path" -ForegroundColor Green
-    } else {
-        Write-Host $Text -ForegroundColor Cyan
-    }
-    if ($redacted.Count -gt 0) {
-        Write-Warning ("{0} password(s) were replaced by tokens: {1}. Store the values as secrets under these names before applying the configuration." -f $redacted.Count, (($redacted | ForEach-Object { "#{$_}#" }) -join ', '))
-    }
+if ($site.Contains('WebApps')) {
+    $site.WebApps = @($site.WebApps | ForEach-Object { Hide-WinDSCExportSecret -Value $_ -Prefix "${SiteName}_$($_.Name)" -Redacted $secretNames })
 }
+$site = Hide-WinDSCExportSecret -Value $site -Prefix $SiteName -Redacted $secretNames
+$pools = @($pools | ForEach-Object { Hide-WinDSCExportSecret -Value $_ -Prefix $_.Name -Redacted $secretNames })
 
-# --- Output Formatting ---
+# --- 4. Output ---
 if ($AsJson) {
-    # Structure roughly matching MachineConfiguration.json
-    $jsonExport = @{
+    $block = [ordered]@{
         TargetMachineNames = @($env:COMPUTERNAME)
-        IISAppPools = $poolsArray
-        IISWebSites = @($siteFormatted)
+        IISAppPools        = $pools
+        IISWebSites        = @($site)
     }
-    
-    $output = $jsonExport | ConvertTo-Json -Depth 10
-    Write-Export -Text $output -Kind 'JSON' -Path $OutputFile
-} 
-else {
-    # Raw Text Dump Mode
+    $output = ConvertTo-Json -InputObject @($block) -Depth 20
+
+    # The export must be a configuration the scripts accept.
+    $schemaPath = Join-Path $PSScriptRoot 'MachineConfiguration.schema.json'
+    foreach ($issue in @(Test-WinDSCConfiguration -Configuration ($output | ConvertFrom-Json) -SchemaPath $schemaPath -MachineName $env:COMPUTERNAME)) {
+        $warnings.Add("Check the export before applying it: $($issue.Severity) at $($issue.Path): $($issue.Message)")
+    }
+    $kind = 'JSON'
+} else {
     $output = "========================================================`n"
     $output += " IIS EXPORT: $SiteName `n"
     $output += "========================================================`n`n"
-    
-    $output += "---- WEBSITE TOP LEVEL ----`n"
-    $output += ($siteFormatted | ConvertTo-Json -Depth 10)
-    
-    if ($appsArray.Count -gt 0) {
-        $output += "`n`n---- NESTED WEB APPLICATIONS ----`n"
-        $output += ($appsArray | ConvertTo-Json -Depth 10)
-    }
-    
+    $output += "---- WEBSITE (applications included) ----`n"
+    $output += ConvertTo-Json -InputObject $site -Depth 20
     $output += "`n`n---- APPLICATION POOLS ----`n"
-    $output += ($poolsArray | ConvertTo-Json -Depth 10)
-    
-    Write-Export -Text $output -Kind 'Raw text' -Path $OutputFile
+    $output += ConvertTo-Json -InputObject @($pools) -Depth 20
+    $kind = 'Raw text'
+}
+
+# The console (and with it transcripts and pipeline logs) gets the export only when it
+# is not written to a file.
+if ($OutputFile) {
+    $output | Out-File -FilePath $OutputFile -Encoding utf8
+    Write-Host "$kind exported to $OutputFile" -ForegroundColor Green
+} else {
+    Write-Host $output -ForegroundColor Cyan
+}
+
+foreach ($warning in $warnings) { Write-Warning $warning }
+if ($secretNames.Count -gt 0) {
+    Write-Warning ("{0} password(s) were not exported. Store them as secrets under these names before applying the configuration: {1}." -f $secretNames.Count, ($secretNames -join ', '))
 }
