@@ -1,5 +1,5 @@
-# Runs Ensure-Directory.ps1 against real folders under TestDrive. Shares are not
-# covered (they need administrator rights).
+# Runs Ensure-Directory.ps1 against real folders under TestDrive. The SMB share cmdlets
+# are mocked, because real shares need administrator rights.
 
 BeforeAll {
     $script = Join-Path (Split-Path $PSScriptRoot -Parent) 'Ensure-Directory.ps1'
@@ -166,6 +166,95 @@ Describe 'Ensure-Directory.ps1' {
             New-Item -ItemType Directory -Path $dir | Out-Null
             & $script -Config ([pscustomobject]@{ Path = $dir; Ensure = 'Absent' }) -WhatIf 6>$null
             Test-Path -LiteralPath $dir | Should -BeTrue
+        }
+    }
+
+    Context 'shares (review V7)' {
+
+        BeforeAll {
+            # Stand-ins for the SmbShare cmdlets, so they can be mocked.
+            function New-SmbShare { param($Name, $Path, $Description, $FullAccess, $ChangeAccess, $ReadAccess) }
+            function Get-SmbShare { param($Name) }
+            function Get-SmbShareAccess { param($Name) }
+            function Grant-SmbShareAccess { param($Name, $AccountName, $AccessRight, [switch]$Force) }
+            function Revoke-SmbShareAccess { param($Name, $AccountName, [switch]$Force) }
+            function Remove-SmbShare { param($Name, [switch]$Force) }
+
+            function New-AccessEntry {
+                param ([string]$Account, [string]$Right)
+                [pscustomobject]@{ AccountName = $Account; AccessRight = $Right; AccessControlType = 'Allow' }
+            }
+        }
+
+        BeforeEach {
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            Mock New-SmbShare {}
+            Mock Get-SmbShare {}
+            Mock Get-SmbShareAccess {}
+            Mock Grant-SmbShareAccess {}
+            Mock Revoke-SmbShareAccess {}
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+        }
+
+        It 'creates a share with only the configured access, so Everyone gets nothing' {
+            $share = [pscustomobject]@{ Name = 'Data'; Permissions = @(
+                    [pscustomobject]@{ AccountName = 'Administrators'; Access = 'FullControl' }
+                    [pscustomobject]@{ AccountName = 'DOMAIN\Readers'; Access = 'Read' }) }
+            Invoke-EnsureDirectory @{ Path = $dir; Share = $share }
+
+            Should -Invoke New-SmbShare -Times 1 -Exactly -ParameterFilter {
+                $Name -eq 'Data' -and $Path -eq $dir -and
+                "$FullAccess" -eq 'Administrators' -and "$ReadAccess" -eq 'DOMAIN\Readers' -and $null -eq $ChangeAccess
+            }
+        }
+
+        It 'gives only Administrators access to a share without permissions' {
+            Invoke-EnsureDirectory @{ Path = $dir; Share = [pscustomobject]@{ Name = 'Data' } }
+
+            Should -Invoke New-SmbShare -Times 1 -Exactly -ParameterFilter { "$FullAccess" -eq 'BUILTIN\Administrators' -and $null -eq $ReadAccess }
+        }
+
+        It 'leaves access that is not configured on an existing share by default' {
+            Mock Get-SmbShare { [pscustomobject]@{ Name = 'Data'; Path = $dir } }
+            Mock Get-SmbShareAccess { New-AccessEntry 'BUILTIN\Administrators' 'Full'; New-AccessEntry 'Everyone' 'Read' }
+            $share = [pscustomobject]@{ Name = 'Data'; Permissions = @([pscustomobject]@{ AccountName = 'Administrators'; Access = 'Full' }) }
+            Invoke-EnsureDirectory @{ Path = $dir; Share = $share }
+
+            Should -Invoke Revoke-SmbShareAccess -Times 0 -Exactly
+            $WinDSCRunResults[0].Status | Should -Be 'Unchanged'
+        }
+
+        It 'removes access that is not configured with RemoveUnlistedAccess' {
+            Mock Get-SmbShare { [pscustomobject]@{ Name = 'Data'; Path = $dir } }
+            Mock Get-SmbShareAccess { New-AccessEntry 'BUILTIN\Administrators' 'Full'; New-AccessEntry 'Everyone' 'Read'; New-AccessEntry 'DOMAIN\Old' 'Change' }
+            $share = [pscustomobject]@{ Name = 'Data'; RemoveUnlistedAccess = $true; Permissions = @(
+                    [pscustomobject]@{ AccountName = 'Administrators'; Access = 'Full' }
+                    [pscustomobject]@{ AccountName = 'DOMAIN\Old'; Ensure = 'Absent' }) }
+            Invoke-EnsureDirectory @{ Path = $dir; Share = $share }
+
+            Should -Invoke Revoke-SmbShareAccess -Times 1 -Exactly -ParameterFilter { $AccountName -eq 'Everyone' }
+            Should -Invoke Revoke-SmbShareAccess -Times 1 -Exactly -ParameterFilter { $AccountName -eq 'DOMAIN\Old' }
+            Should -Invoke Revoke-SmbShareAccess -Times 0 -Exactly -ParameterFilter { $AccountName -like '*Administrators' }
+        }
+
+        It 'removes nothing under -WhatIf, but lists it' {
+            Mock Get-SmbShare { [pscustomobject]@{ Name = 'Data'; Path = $dir } }
+            Mock Get-SmbShareAccess { New-AccessEntry 'BUILTIN\Administrators' 'Full'; New-AccessEntry 'Everyone' 'Read' }
+            $share = [pscustomobject]@{ Name = 'Data'; RemoveUnlistedAccess = $true; Permissions = @([pscustomobject]@{ AccountName = 'Administrators'; Access = 'Full' }) }
+            & $script -Config ([pscustomobject]@{ Path = $dir; Share = $share }) -WhatIf 6>$null
+
+            Should -Invoke Revoke-SmbShareAccess -Times 0 -Exactly
+            ($WinDSCRunResults[0].Changes -join "`n") | Should -Match 'Removed share access Read for Everyone'
+        }
+
+        It 'never removes all access when no account is granted any' {
+            Mock Get-SmbShare { [pscustomobject]@{ Name = 'Data'; Path = $dir } }
+            Mock Get-SmbShareAccess { New-AccessEntry 'Everyone' 'Read' }
+            $share = [pscustomobject]@{ Name = 'Data'; RemoveUnlistedAccess = $true; Permissions = @([pscustomobject]@{ AccountName = 'DOMAIN\Old'; Ensure = 'Absent' }) }
+            Invoke-EnsureDirectory @{ Path = $dir; Share = $share }
+
+            Should -Invoke Revoke-SmbShareAccess -Times 0 -Exactly
+            $WinDSCRunResults[0].Status | Should -Be 'Failed'
         }
     }
 }

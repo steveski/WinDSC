@@ -247,6 +247,30 @@ Describe 'Test-WinDSCConfiguration' {
         }
     }
 
+    Context 'security settings (review V5, V7, V11, V12)' {
+
+        It 'accepts Exportable, RemoveFeatureFiles and RemoveUnlistedAccess' {
+            Get-BlockIssue ('"RemoveFeatureFiles": true, "DisabledFeatures": ["Telnet-Client"],' +
+                ' "Certificates": [ { "SecureFile": "a.pfx", "PasswordKey": "A", "ManageForAccount": "Computer", "Exportable": true } ],' +
+                ' "Directories": [ { "Path": "D:\\Data", "Share": { "Name": "Data", "RemoveUnlistedAccess": true, "Permissions": [ { "AccountName": "Administrators", "Access": "Full" } ] } } ]') |
+                Should -BeNullOrEmpty
+        }
+
+        It 'requires an account with access when RemoveUnlistedAccess is set' {
+            $errors = Get-ErrorText (Get-BlockIssue ('"Directories": [ { "Path": "D:\\Data", "Share": { "Name": "A", "RemoveUnlistedAccess": true },' +
+                ' "Shares": [ { "Name": "B" }, { "Name": "C", "RemoveUnlistedAccess": true, "Permissions": [ { "AccountName": "Everyone", "Ensure": "Absent" } ] } ] } ]'))
+            $errors | Should -Match 'Directories\[0\].Share.RemoveUnlistedAccess: is true but no account is granted access'
+            $errors | Should -Match 'Directories\[0\].Shares\[1\].RemoveUnlistedAccess: is true'
+            $errors | Should -Not -Match 'Shares\[0\]'
+        }
+
+        It 'checks host names in Hosts' {
+            $errors = Get-ErrorText (Get-BlockIssue '"Hosts": [ { "HostName": "a#b", "IpAddress": "10.0.0.1" }, { "HostName": "ok.local", "IpAddress": "10.0.0.2" } ]')
+            $errors | Should -Match "Hosts\[0\].HostName: 'a#b' is not a valid host name"
+            $errors | Should -Not -Match 'Hosts\[1\]'
+        }
+    }
+
     Context 'rules across the blocks for one machine' {
 
         It 'warns when a resource is defined in two blocks for the same machine' {
@@ -301,6 +325,36 @@ Describe 'Test-WinDSCConfiguration' {
             Get-Issue -Json $json -MachineName 'WEB01' | Should -BeNullOrEmpty
             Get-ErrorText (Get-Issue -Json $json -MachineName 'WEB02') | Should -Match "\[1\].Hosts\[0\].IpAddress"
         }
+    }
+}
+
+Describe 'Test-WinDSCCertificateFileList (review V6)' {
+
+    BeforeAll {
+        $config = '[
+            { "TargetMachineNames": ["WEB01"], "Certificates": [
+                { "SecureFile": "a.pfx", "PasswordKey": "A", "ManageForAccount": "Computer" },
+                { "Thumbprint": "X", "Ensure": "Absent", "ManageForAccount": "Computer" } ] },
+            { "TargetMachineNames": ["WEB02"], "Certificates": [ { "SecureFile": "b.pfx", "PasswordKey": "B", "ManageForAccount": "Computer" } ] } ]' | ConvertFrom-Json
+    }
+
+    It 'reports an installed certificate file that the deployment does not provide' {
+        $issues = @(Test-WinDSCCertificateFileList -Configuration $config -FileName @('a.pfx'))
+        $issues.Count | Should -Be 1
+        $issues[0].Path | Should -Be '[1].Certificates[0].SecureFile'
+        $issues[0].Message | Should -Match "'b.pfx' is not in the certificate files the deployment provides \(a.pfx\)"
+    }
+
+    It 'accepts a complete list, and ignores certificates being removed' {
+        Test-WinDSCCertificateFileList -Configuration $config -FileName @('a.pfx', 'b.pfx') | Should -BeNullOrEmpty
+    }
+
+    It 'treats an empty list (from an empty pipeline parameter) as no files' {
+        @(Test-WinDSCCertificateFileList -Configuration $config -FileName @('')).Count | Should -Be 2
+    }
+
+    It 'checks only one machine with -MachineName' {
+        Test-WinDSCCertificateFileList -Configuration $config -FileName @('a.pfx') -MachineName 'WEB01' | Should -BeNullOrEmpty
     }
 }
 

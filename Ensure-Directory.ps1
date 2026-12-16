@@ -216,6 +216,19 @@ if ($Config.Permissions) {
 }
 
 # 4. Ensure Shares
+
+# True if a share access entry's account ($EntryName, e.g. "BUILTIN\Administrators") is
+# the configured account ($Account, e.g. "Administrators" or "BUILTIN\Administrators").
+function Test-ShareAccountMatch {
+    param ([string]$EntryName, [string]$Account)
+    $EntryName -eq $Account -or $EntryName.EndsWith("\$Account", [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+# SMB calls it "Full"; NTFS, and so many configurations, "FullControl".
+function ConvertTo-ShareAccessRight {
+    param ([string]$Access)
+    if ($Access -eq 'FullControl') { 'Full' } else { $Access }
+}
 $sharesToProcess = @()
 if ($Config.Share) { $sharesToProcess += $Config.Share }
 if ($Config.Shares) { $sharesToProcess += $Config.Shares }
@@ -245,9 +258,26 @@ foreach ($shareConfig in $sharesToProcess) {
             continue
         }
     } else {
+        # Create the share with the configured access only. Without access parameters,
+        # New-SmbShare grants Everyone Read, which then stayed on every share (review V7).
+        # With no permissions configured, only Administrators get access.
+        $createParams = @{ Name = $shareName; Path = $Config.Path; Description = $shareConfig.Description; ErrorAction = 'Stop' }
+        $grants = @{ Full = @(); Change = @(); Read = @() }
+        foreach ($perm in @($shareConfig.Permissions)) {
+            if (-not $perm -or -not $perm.AccountName -or $perm.Ensure -eq 'Absent') { continue }
+            $right = ConvertTo-ShareAccessRight $perm.Access
+            if ($grants.ContainsKey($right)) { $grants[$right] += $perm.AccountName }
+        }
+        if ($grants.Full.Count + $grants.Change.Count + $grants.Read.Count -eq 0) {
+            $grants.Full = @('BUILTIN\Administrators')
+        }
+        if ($grants.Full.Count) { $createParams.FullAccess = $grants.Full }
+        if ($grants.Change.Count) { $createParams.ChangeAccess = $grants.Change }
+        if ($grants.Read.Count) { $createParams.ReadAccess = $grants.Read }
+
         if ($PSCmdlet.ShouldProcess($shareName, "Create share for $($Config.Path)")) {
             try {
-                New-SmbShare -Name $shareName -Path $Config.Path -Description $shareConfig.Description -ErrorAction Stop | Out-Null
+                New-SmbShare @createParams | Out-Null
                 Write-Verbose "Created Share $shareName"
             } catch {
                 Add-WinDSCFailure -Result $result -Message "Failed to create share ${shareName}: $_"
@@ -257,7 +287,12 @@ foreach ($shareConfig in $sharesToProcess) {
         Add-WinDSCChange -Result $result -Description "Created share $shareName"
     }
 
-    if (-not $shareConfig.Permissions) { continue }
+    if (-not $shareConfig.Permissions) {
+        if ($shareConfig.RemoveUnlistedAccess -eq $true) {
+            Add-WinDSCFailure -Result $result -Message "Share ${shareName}: RemoveUnlistedAccess is set but no Permissions are configured, so no access was removed."
+        }
+        continue
+    }
 
     # Under -WhatIf a new share was not created, so there is nothing to compare against:
     # every listed permission would be applied.
@@ -271,10 +306,7 @@ foreach ($shareConfig in $sharesToProcess) {
         $ensurePerm = if ($perm.Ensure) { $perm.Ensure } else { "Present" }
 
         # "Everyone" matches "Everyone"; "Administrators" matches "BUILTIN\Administrators".
-        $accountEntries = @($currentAccess | Where-Object {
-            $_.AccountName -eq $acc -or
-            $_.AccountName.EndsWith("\$acc", [System.StringComparison]::OrdinalIgnoreCase)
-        })
+        $accountEntries = @($currentAccess | Where-Object { Test-ShareAccountMatch -EntryName $_.AccountName -Account $acc })
 
         if ($ensurePerm -eq "Absent") {
             if ($accountEntries.Count -eq 0) {
@@ -293,10 +325,7 @@ foreach ($shareConfig in $sharesToProcess) {
                 Add-WinDSCChange -Result $result -Description $description
             }
         } else {
-            $access = $perm.Access
-
-            # Handle terminology mismatch: NTFS uses "FullControl", SMB Uses "Full"
-            if ($access -eq "FullControl") { $access = "Full" }
+            $access = ConvertTo-ShareAccessRight $perm.Access
 
             $alreadyGranted = $accountEntries | Where-Object {
                 [string]$_.AccessControlType -eq 'Allow' -and [string]$_.AccessRight -eq $access
@@ -318,6 +347,36 @@ foreach ($shareConfig in $sharesToProcess) {
             } else {
                 Add-WinDSCChange -Result $result -Description $description
             }
+        }
+    }
+
+    # Access for accounts that are not in Permissions: removed only with RemoveUnlistedAccess.
+    # Accounts with Ensure Absent were handled above, so they count as listed here.
+    $mentioned = @($shareConfig.Permissions | Where-Object { $_ -and $_.AccountName } | ForEach-Object { $_.AccountName })
+    $listed = @($shareConfig.Permissions | Where-Object { $_ -and $_.AccountName -and $_.Ensure -ne 'Absent' } | ForEach-Object { $_.AccountName })
+    foreach ($entry in @($currentAccess | Where-Object { [string]$_.AccessControlType -eq 'Allow' })) {
+        $isListed = @($mentioned | Where-Object { Test-ShareAccountMatch -EntryName $entry.AccountName -Account $_ }).Count -gt 0
+        if ($isListed) { continue }
+
+        if ($shareConfig.RemoveUnlistedAccess -ne $true) {
+            Write-Verbose "Share access $($entry.AccessRight) for $($entry.AccountName) on $shareName is not in the configuration; leaving it (set RemoveUnlistedAccess to remove it)."
+            continue
+        }
+        if ($listed.Count -eq 0) {
+            Add-WinDSCFailure -Result $result -Message "Share ${shareName}: RemoveUnlistedAccess is set but no account is granted access, so $($entry.AccountName) was kept."
+            continue
+        }
+
+        $description = "Removed share access $($entry.AccessRight) for $($entry.AccountName) on $shareName, which is not in the configuration"
+        if ($PSCmdlet.ShouldProcess($shareName, "Revoke share access for $($entry.AccountName)")) {
+            try {
+                Revoke-SmbShareAccess -Name $shareName -AccountName $entry.AccountName -Force -ErrorAction Stop | Out-Null
+                Add-WinDSCChange -Result $result -Description $description
+            } catch {
+                Add-WinDSCFailure -Result $result -Message "Failed to revoke share access for $($entry.AccountName) on ${shareName}: $_"
+            }
+        } else {
+            Add-WinDSCChange -Result $result -Description $description
         }
     }
 }

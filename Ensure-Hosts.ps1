@@ -5,7 +5,8 @@
 .DESCRIPTION
     Reads the %windir%\system32\drivers\etc\hosts file. If the specified hostname
     is found, its IP address is updated if it differs. If not found, a new entry
-    is appended. No entries are removed.
+    is appended. Entries with Ensure = Absent are removed. Before the first change of a
+    run, the file is copied to hosts.windsc.bak next to it.
 
 .PARAMETER Config
     A hashtable or custom object containing a 'Hosts' array.
@@ -47,6 +48,10 @@ if (-not (Test-Path $hostsFilePath)) {
 # so a Hosts list with exactly one entry was silently ignored.
 $hostsArray = @($Config.Hosts | Where-Object { $null -ne $_ })
 
+# The hosts file is copied once per run, before the first change (review V11).
+$backupPath = "$hostsFilePath.windsc.bak"
+$backedUp = $false
+
 if ($hostsArray.Count -gt 0) {
     foreach ($hostConfig in $hostsArray) {
         $hostname = $hostConfig.HostName
@@ -56,6 +61,14 @@ if ($hostsArray.Count -gt 0) {
 
         if (-not $hostname) {
             Add-WinDSCFailure -Result $result -Message "Invalid host entry found. HostName missing. Skipping."
+            Complete-WinDSCResult -Result $result
+            continue
+        }
+
+        # A name with a space or '#' would add other names to the line, or comment out
+        # the rest of it (review V11).
+        if (-not (Test-WinDSCHostName -Name $hostname)) {
+            Add-WinDSCFailure -Result $result -Message "Host entry '$hostname' is not a valid host name (letters, digits, '-', '_' and '.'). Skipping."
             Complete-WinDSCResult -Result $result
             continue
         }
@@ -141,6 +154,11 @@ if ($hostsArray.Count -gt 0) {
         if ($contentModified) {
             if ($PSCmdlet.ShouldProcess($hostsFilePath, $changeDescription)) {
                 try {
+                    if (-not $backedUp) {
+                        Copy-Item -LiteralPath $hostsFilePath -Destination $backupPath -Force -ErrorAction Stop
+                        $backedUp = $true
+                        Write-Verbose "Copied the hosts file to $backupPath"
+                    }
                     $newContent | Set-Content -Path $hostsFilePath -Force -ErrorAction Stop
                     Add-WinDSCChange -Result $result -Description $changeDescription
                 } catch {

@@ -431,6 +431,17 @@ function Test-WinDSCBlockRule {
                 }
             }
         }
+
+        # Shares: RemoveUnlistedAccess needs at least one account that keeps access.
+        $shares = @(@($directory.Share) + @($directory.Shares) | Where-Object { (Get-WinDSCJsonType $_) -eq 'object' })
+        foreach ($share in $shares) {
+            if ($share.RemoveUnlistedAccess -ne $true -or (Test-WinDSCIsAbsent $share)) { continue }
+            $granted = @($share.Permissions | Where-Object { (Get-WinDSCJsonType $_) -eq 'object' -and -not (Test-WinDSCIsAbsent $_) })
+            if ($granted.Count -eq 0) {
+                $sharePath = if ($directory.Share -eq $share) { "$directoryPath.Share" } else { "$directoryPath.Shares[$([array]::IndexOf(@($directory.Shares), $share))]" }
+                $Issues.Add((New-WinDSCIssue -Severity Error -Path "$sharePath.RemoveUnlistedAccess" -Message "is true but no account is granted access in Permissions; list at least one"))
+            }
+        }
     }
     Add-WinDSCDuplicateIssue -Entries $directoryKeys -What 'Folder' -Issues $Issues
 
@@ -529,6 +540,9 @@ function Test-WinDSCBlockRule {
         if ((Get-WinDSCJsonType $entry) -ne 'object') { continue }
         if (Test-WinDSCHasValue $entry.HostName) {
             $hostKeys += [pscustomobject]@{ Key = $entry.HostName.ToLowerInvariant(); Display = $entry.HostName; Path = "$entryPath.HostName" }
+            if (-not (Test-WinDSCHostName -Name $entry.HostName)) {
+                $Issues.Add((New-WinDSCIssue -Severity Error -Path "$entryPath.HostName" -Message "'$($entry.HostName)' is not a valid host name: use letters, digits, '-', '_' and '.', in labels of up to 63 characters"))
+            }
         }
         if (-not (Test-WinDSCIsAbsent $entry) -and (Test-WinDSCHasValue $entry.IpAddress)) {
             $address = $null
@@ -716,4 +730,38 @@ function Test-WinDSCConfiguration {
         if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $issue }
     })
     return $unique
+}
+
+<#
+.SYNOPSIS
+    Checks that every certificate the configuration installs is in a list of files, such
+    as the secure files the pipeline downloads (its certificateFiles parameter).
+    Returns an Error issue for each SecureFile that is not in the list.
+#>
+function Test-WinDSCCertificateFileList {
+    [CmdletBinding()]
+    param (
+        [object]$Configuration,
+        [AllowEmptyCollection()]
+        [AllowNull()]
+        [string[]]$FileName,
+        [string]$MachineName
+    )
+
+    $available = @($FileName | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+    $blocks = @($Configuration)
+    for ($i = 0; $i -lt $blocks.Count; $i++) {
+        $block = $blocks[$i]
+        if ((Get-WinDSCJsonType $block) -ne 'object') { continue }
+        if ($MachineName -and @($block.TargetMachineNames) -notcontains $MachineName) { continue }
+        $j = 0
+        foreach ($certificate in @($block.Certificates)) {
+            $path = "[$i].Certificates[$j]"
+            $j++
+            if ((Get-WinDSCJsonType $certificate) -ne 'object' -or (Test-WinDSCIsAbsent $certificate)) { continue }
+            if ((Test-WinDSCHasValue $certificate.SecureFile) -and $available -notcontains $certificate.SecureFile) {
+                New-WinDSCIssue -Severity Error -Path "$path.SecureFile" -Message ("'{0}' is not in the certificate files the deployment provides ({1}); add it to the pipeline's certificateFiles parameter" -f $certificate.SecureFile, $(if ($available.Count) { $available -join ', ' } else { 'none' }))
+            }
+        }
+    }
 }

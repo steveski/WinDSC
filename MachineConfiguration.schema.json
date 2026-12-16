@@ -41,9 +41,13 @@
           "items": { "type": "string", "minLength": 1 }
         },
         "DisabledFeatures": {
-          "description": "Windows features to uninstall. They are removed with -Remove, which also deletes the payload.",
+          "description": "Windows features to uninstall. Their files are kept unless RemoveFeatureFiles is true.",
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
+        },
+        "RemoveFeatureFiles": {
+          "description": "true also deletes the files of DisabledFeatures (Uninstall-WindowsFeature -Remove); installing them again then needs installation media. Default false.",
+          "type": "boolean"
         },
         "IISServerAdvancedSettings": {
           "description": "Server-wide settings written to MACHINE/WEBROOT. Each key is a configuration path containing '/', e.g. system.web/machineKey/validation.",
@@ -162,6 +166,10 @@
         "Permissions": {
           "type": "array",
           "items": { "$ref": "#/definitions/sharePermission" }
+        },
+        "RemoveUnlistedAccess": {
+          "description": "true removes share access for accounts not in Permissions (such as Everyone: Read on shares created by older versions). Default false.",
+          "type": "boolean"
         },
         "Type": { "description": "Not used.", "type": "string" },
         "AdministrativeShare": { "description": "Not used.", "type": "boolean" }
@@ -379,7 +387,7 @@
       "additionalProperties": false,
       "patternProperties": { "^_": {} },
       "properties": {
-        "HostName": { "type": "string", "minLength": 1, "pattern": "^\\S+$" },
+        "HostName": { "description": "Letters, digits, '-', '_' and '.'.", "type": "string", "minLength": 1, "pattern": "^\\S+$" },
         "IpAddress": { "description": "IPv4 or IPv6 address. Required unless Ensure is Absent.", "type": "string", "minLength": 1 },
         "Ensure": { "$ref": "#/definitions/ensure" }
       },
@@ -411,6 +419,10 @@
         "PasswordKey": { "description": "Name of the environment variable or SecretManagement secret that holds the PFX password.", "type": "string", "minLength": 1 },
         "ManageForAccount": { "type": "string", "enum": ["Computer", "User"] },
         "ReadAccessAccounts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "Exportable": {
+          "description": "true imports the private key as exportable, so it can be copied off the server. Default false. Applies when the certificate is installed; an installed certificate is not imported again.",
+          "type": "boolean"
+        },
         "Accounts": {
           "description": "Map of account to Read or FullControl on the private key.",
           "type": "object",

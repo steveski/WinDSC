@@ -18,6 +18,12 @@
     Check only the blocks for this machine, as a run on that machine would. Without it,
     every block is checked, for every machine named in it.
 
+.PARAMETER CertificateFile
+    The certificate files the deployment provides, e.g. the pipeline's certificateFiles
+    parameter. Every SecureFile of a certificate that is installed (Ensure Present) must
+    be in this list; one that is missing is an error, found here rather than on the
+    servers. Without this parameter the check is skipped.
+
 .PARAMETER WarningsAsErrors
     Exit 1 on warnings too, for example in a build that should stop on a misspelt property.
 
@@ -32,6 +38,8 @@ param (
     [string]$ConfigurationPath = '.\MachineConfiguration.json',
 
     [string]$MachineName,
+
+    [string[]]$CertificateFile,
 
     [switch]$WarningsAsErrors
 )
@@ -51,7 +59,11 @@ try {
     exit 1
 }
 
-$issues = @(Test-WinDSCConfiguration -Configuration $configData -SchemaPath (Join-Path $PSScriptRoot 'MachineConfiguration.schema.json') -MachineName $MachineName | Sort-Object -Property Path)
+$issues = @(Test-WinDSCConfiguration -Configuration $configData -SchemaPath (Join-Path $PSScriptRoot 'MachineConfiguration.schema.json') -MachineName $MachineName)
+if ($PSBoundParameters.ContainsKey('CertificateFile')) {
+    $issues += @(Test-WinDSCCertificateFileList -Configuration $configData -FileName $CertificateFile -MachineName $MachineName)
+}
+$issues = @($issues | Sort-Object -Property Path)
 $errors = @($issues | Where-Object { $_.Severity -eq 'Error' })
 $warnings = @($issues | Where-Object { $_.Severity -eq 'Warning' })
 

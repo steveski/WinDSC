@@ -217,7 +217,9 @@ Each issue gives its place in the file: `[0]` is the first block, `.IISWebSites[
 |---|---|
 | Structure, against `MachineConfiguration.schema.json`: property types, required properties (including those required only for `Present`, such as a site's `ContentPath`, or only for `Absent`, such as a certificate's `Thumbprint`), allowed values, port numbers | Error |
 | A property the schema does not know: it is ignored, and usually misspelt (`ContentPth`, `AppPol`) | Warning |
-| NTFS `Access`, `Inheritance` and `Propagation` values; hosts and binding IP addresses; folder and virtual directory paths that are not absolute | Error |
+| NTFS `Access`, `Inheritance` and `Propagation` values; hosts and binding IP addresses; host names in `Hosts`; folder and virtual directory paths that are not absolute | Error |
+| `RemoveUnlistedAccess` on a share with no account granted access | Error |
+| With `Test-MachineConfiguration.ps1 -CertificateFile`: a certificate to install whose `SecureFile` is not in the list | Error |
 | `https` binding settings (`SslFlags`, `Certificate…`) on another protocol; both `CertificateThumbprint` and `CertificateSubject`; a thumbprint that is not 40 hexadecimal digits; SNI without `HostHeader`; `RemoveUnlistedBindings` with no bindings; a virtual directory at an application's path | Error |
 | An `https` binding without `CertificateThumbprint` or `CertificateSubject` (its certificate must be bound some other way) | Warning |
 | `Ensure: Absent` on a folder that must never be deleted: a drive or share root, anything in the Windows folder, Program Files, ProgramData, the Users folder, a user profile, the WinDSC scripts folder, or a folder containing one of these | Error |
@@ -328,7 +330,8 @@ Windows feature names, as listed by `Get-WindowsFeature`.
 ```
 
 - Enabled features are installed with `-IncludeManagementTools`.
-- Disabled features are uninstalled with **`-Remove`**. This also deletes the feature's payload from the component store, so installing it again later needs installation media or Windows Update access.
+- Disabled features are uninstalled. Their files stay in the component store, so the feature can be installed again without media.
+- `"RemoveFeatureFiles": true` on the block also deletes those files (`Uninstall-WindowsFeature -Remove`). Installing the feature again then needs installation media or Windows Update access. Use it only to reduce the attack surface or disk use on purpose.
 - If a feature change needs a reboot, WinDSC does **not** restart the server. Check the output and schedule a reboot yourself.
 
 ### 6.6 `IISServerAdvancedSettings` — *object, or array of objects*
@@ -379,10 +382,24 @@ Permissions are **additive**. A `Present` rule adds rights; it never takes away 
 | `Description` | string | Share description. Used only when the share is created. |
 | `Ensure` | string | `Absent` removes the share (the folder is kept). |
 | `Permissions` | array | `AccountName`, `Access` (`Full` / `FullControl`, `Change`, `Read`, `Custom`) and `Ensure`. |
+| `RemoveUnlistedAccess` | bool | `true` removes share access for any account that is not in `Permissions`. Default `false`: such access is left in place, and listed with `-Verbose`. |
 
 `Type` and `AdministrativeShare` appear in the sample file but are not used by the script.
 
-> ⚠ Windows gives **Everyone: Read** on every new share. Add `{ "AccountName": "Everyone", "Ensure": "Absent" }` to the share's `Permissions` if that is not what you want.
+A **new share** gets exactly the access in `Permissions`. Without any permissions, only `BUILTIN\Administrators` gets Full access. Windows' default of **Everyone: Read** is not given. An **existing share** keeps access that is not configured, for example `Everyone: Read` on shares created by older versions of WinDSC, unless `RemoveUnlistedAccess` is `true`:
+
+```json
+"Share": {
+    "Name": "Reports",
+    "RemoveUnlistedAccess": true,
+    "Permissions": [
+        { "AccountName": "Administrators", "Access": "Full" },
+        { "AccountName": "DOMAIN\\ReportReaders", "Access": "Read" }
+    ]
+}
+```
+
+`RemoveUnlistedAccess` needs at least one account with access; otherwise nothing is removed and the folder is reported as `Failed`. Only *Allow* entries are removed.
 
 If a share already exists but points to a different folder, the script warns and leaves it unchanged.
 
@@ -529,11 +546,13 @@ A virtual directory is created if missing and its `PhysicalPath` corrected if it
 
 | Property | Type | Description |
 |---|---|---|
-| `HostName` | string | **Required.** |
+| `HostName` | string | **Required.** Letters, digits, `-`, `_` and `.`, in labels of up to 63 characters. A name with a space or `#` is refused, because it would add other names to the line or comment out the rest of it. |
 | `IpAddress` | string | **Required for `Present`.** Must be a valid IPv4 or IPv6 address. Entries with a missing or invalid address are skipped and reported as `Failed`. |
 | `Ensure` | string | `Absent` removes the name from every line it appears on. If a line has no names left, the line is removed. |
 
 If the host name already exists with a different IP, the whole line is rewritten with the new IP. Any other names on that line move with it.
+
+Before the first change of a run, the hosts file is copied to `hosts.windsc.bak` in the same folder (`%windir%\System32\drivers\etc`). It holds the file as it was before the latest run that changed it.
 
 ### 6.11 `EventLogs` — *object (dictionary)*
 
@@ -575,7 +594,7 @@ A source that is already registered to a different log is reported but not moved
 | `ManageForAccount` | string | Which store to remove it from. |
 | `Name` | string | A label only. |
 
-Private keys are imported as **exportable** and persisted to the machine key store.
+Private keys are persisted to the machine key store and are **not exportable**: they can be used on the server, but not copied off it. Add `"Exportable": true` to a certificate only if you need to export its key, for example to move it to another server. This applies when the certificate is installed. A certificate that is already in the store is not imported again, so to change it, remove the certificate and run again.
 
 ---
 
@@ -663,7 +682,7 @@ $env:SvcApiPwd  = Read-Host 'svc-api password'
 
 On each run the certificate step expects:
 
-1. A file `Certificates\<SecureFile>` in the folder that contains the scripts. To use another folder, call `Ensure-Certs.ps1` directly with `-CertificateFolder`.
+1. A file `<SecureFile>` in the `Certificates` folder next to the scripts, or in the folder given with `-CertificateFolder`.
 2. An environment variable (or SecretManagement secret) whose **name** is the certificate's `PasswordKey` and whose **value** is the PFX password.
 
 Manual example:
@@ -695,13 +714,13 @@ Remove-Item Env:\TheApp_Dev
 | Stage / step | Action |
 |---|---|
 | **DeployArtifacts → Generate: tests** | Downloads Pester 5 and PSScriptAnalyzer into the agent's temp folder, runs `tests\Invoke-Tests.ps1`, and publishes the results to the run's *Tests* tab. Any failure stops the build, so nothing is deployed. |
-| **DeployArtifacts → Generate: validate** | Runs `Test-MachineConfiguration.ps1` on `MachineConfiguration.json`. An error stops the build, so an invalid configuration never reaches a server. |
+| **DeployArtifacts → Generate: validate** | Runs `Test-MachineConfiguration.ps1` on `MachineConfiguration.json`, with `-CertificateFile` set to the `certificateFiles` parameter. An error, including a certificate whose file is not in `certificateFiles`, stops the build, so an invalid configuration never reaches a server. |
 | **DeployArtifacts → Generate: package** | Copies the scripts, the schema and `MachineConfiguration.json` into a folder and publishes them as the pipeline artifact `Server DSC Scripts`. It publishes only on `refs/heads/main`. |
 | **Deploy** (deployment job, `rolling`, `maxParallel: 100%`) | Runs on **every VM** in environment `<environment>-<serverGroup>`: |
 | 1. Download artifact | Into `$(Pipeline.Workspace)/$(Build.DefinitionName)`. |
-| 2. Download secure files | For each certificate in this machine's block, looks up `SecureFile` in the project's Secure Files library through the REST API (using `System.AccessToken`) and saves it to `Certificates\`. |
-| 3. Apply | Runs the orchestrator, which resolves the tokens in memory. Token values, app pool passwords and certificate passwords come from pipeline variables, passed through the step's `env:` block, never on the command line. The step fails if a token has no value, the configuration is not valid, or any resource fails (exit code 1). The log ends with the summary. |
-| 4. Clean up | Always deletes `Certificates\` and the downloaded `MachineConfiguration.json` (which holds no secrets). |
+| 2. Download secure files | One `DownloadSecureFile@1` task per file in the `certificateFiles` parameter. The task enforces the secure file's pipeline authorisation, saves the file in `$(Agent.TempDirectory)` and deletes it when the job ends. |
+| 3. Apply | Runs the orchestrator with `-CertificateFolder $(Agent.TempDirectory)`. It resolves the tokens in memory. Token values, app pool passwords and certificate passwords come from pipeline variables, passed through the step's `env:` block, never on the command line. The step fails if a token has no value, the configuration is not valid, or any resource fails (exit code 1). The log ends with the summary. |
+| 4. Clean up | Always deletes the downloaded `MachineConfiguration.json` (which holds no secrets), and a `Certificates\` folder if there is one. |
 
 ### 9.2 Parameters
 
@@ -711,6 +730,7 @@ Remove-Item Env:\TheApp_Dev
 | `serverGroup` | `internal` | Selects the variable group and the ADO Environment. |
 | `publishPath` | `$(Build.ArtifactStagingDirectory)/Publish` | Staging folder for the artifact. |
 | `whatIf` | `false` | Plan run: every server reports what would change, and nothing is changed. Read the summary in each server's *Apply* log. |
+| `certificateFiles` | `[TheApp_Dev.pfx]` | The secure files to download: every `SecureFile` of a certificate to install. All of them are downloaded to every server of the run, and deleted after the job. Set the default to your own list, or pass it when queuing. |
 
 ### 9.3 One-time setup
 
@@ -726,9 +746,8 @@ Remove-Item Env:\TheApp_Dev
      - one variable per certificate `PasswordKey`, e.g. `TheApp_Dev` (secret)
    - `AbsentCertificate`: `AbsentCertThumbprint_<Name>` for each certificate to remove.
    - Authorise both groups for the pipeline.
-4. **Secure files** (*Pipelines → Library → Secure files*): upload each PFX with the exact name used in `SecureFile`. The project's *Build Service* identity needs at least **Reader** on the secure file.
-5. **OAuth token:** the download step needs `System.AccessToken`. The YAML maps it explicitly. Make sure the project or organization setting *Limit job authorization scope* does not stop the build identity from reading the library.
-6. **Pipeline variables:** set `DevOpsProjectname` (and `buildDefinitionNmaeToDeploy` if you keep the `specific` download mode) to match your project.
+4. **Secure files** (*Pipelines → Library → Secure files*): upload each PFX with the exact name used in `SecureFile`, and list it in the `certificateFiles` parameter. On the first run, Azure DevOps asks you to **authorise** the pipeline to use each file (or authorise it in the secure file's *Pipeline permissions*). Only authorised pipelines can download it.
+5. **Pipeline variables:** set `DevOpsProjectname` (and `buildDefinitionNmaeToDeploy` if you keep the `specific` download mode) to match your project.
 
 ### 9.4 Secret variables and environment mapping
 
@@ -818,12 +837,16 @@ finally {
 .\Export-IISConfiguration.ps1 -SiteName "Site1" -AsJson -OutputFile C:\temp\site1.json
 ```
 
-The export covers the site, its first-level applications and the app pools they use. Treat the output as **a starting point, not a ready-to-apply configuration**:
+The export covers the site, its first-level applications and the app pools they use.
+
+**Passwords are not exported.** Every setting whose name ends in `password`, such as an app pool's `processModel.password` (which IIS returns decrypted), is replaced by a token named after where it was found, for example `#{Pool1_AdvancedSettings_processModel_password}#`. The script lists these tokens at the end. Store the real values as secrets under those names (see [section 7](#7-token-substitution)), or replace the setting with the pool's `IdentityName` and `PasswordKey`. With `-OutputFile`, the export is written only to the file, not to the console, so it does not end up in transcripts or pipeline logs.
+
+Treat the output as **a starting point, not a ready-to-apply configuration**:
 
 - Bindings are exported as `BindingInformation` (`IP:Port:Host`), not in the `Protocol/Port/HostHeader` form that `Ensure-Website.ps1` reads.
 - `AdvancedSettings` contains every attribute, including defaults and read-only values. Remove everything you do not intend to manage.
 - Virtual directories, nested applications more than one level deep, and authentication and other `system.webServer` sections are not exported.
-- The export may contain **credentials**, such as app pool or virtual directory passwords. Handle the output file as a secret.
+- Other sensitive values, such as user names or connection strings in settings, are exported as they are. Review the file before committing it.
 
 ---
 
@@ -848,7 +871,9 @@ The scripts write to the console. Use `-Verbose` for per-resource detail, and `S
 | `Failed to set property 'X' … Check property spelling/casing!` | The property does not exist at that path. Check its name in `%windir%\System32\inetsrv\config\schema\IIS_schema.xml`, or with `Get-ItemProperty IIS:\Sites\<site> \| fl *`. |
 | `IdentityName '…' needs a PasswordKey` | The pool names an account but no password source. Add `PasswordKey`. |
 | `no password found for '…'` (app pool) | The environment variable or secret named by the pool's `PasswordKey` does not exist in the process (see [9.4](#94-secret-variables-and-environment-mapping)). |
-| `Certificate file not found` | The PFX is not in the `Certificates` folder next to the scripts. The certificate is reported as `Failed` and the run continues. |
+| `Certificate file not found` | The PFX is not in the certificate folder (`Certificates` next to the scripts, or `-CertificateFolder`). In the pipeline: the file is missing from `certificateFiles`. The certificate is reported as `Failed` and the run continues. |
+| `'x.pfx' is not in the certificate files the deployment provides` (build) | Add the file to the pipeline's `certificateFiles` parameter, and upload it as a secure file. |
+| A run waits with *This pipeline needs permission to access a resource* | The first use of a secure file must be authorised for the pipeline. Choose *Permit* (or set it in the secure file's *Pipeline permissions*). |
 | `No certificate with thumbprint … in Cert:\LocalMachine\My for binding …` | The certificate is not in the store. Import it with `Certificates` in the same block (they run before sites), or check the thumbprint. With `CertificateSubject`, the certificate must also be valid now and have a private key. |
 | `… has no private key` (binding) | The certificate was imported without its key, e.g. from a `.cer` file. Import the PFX. |
 | `No password found for <file>.pfx` | The environment variable or secret named by the certificate's `PasswordKey` does not exist in the process (see [9.4](#94-secret-variables-and-environment-mapping)). |
@@ -871,7 +896,8 @@ The repository includes automated tests for the **scripts**, not for your config
 | `WinDSC.Common.Tests.ps1` | Secret lookup (environment, SecretManagement), in-memory token resolution, hiding of password and key values. |
 | `Convert-Tokens.Tests.ps1` | Token replacement, `-Values` priority, `-FailOnMissing`, JSON escaping, UTF-8 without BOM. |
 | `Ensure-Hosts.Tests.ps1` | Add, update, remove, idempotency and `-WhatIf`, run against a copy of a hosts file. |
-| `Ensure-Directory.Tests.ps1` | Folder create and remove (a drive root is refused), attributes, NTFS grant and revoke, results and `-WhatIf` (shares not covered). |
+| `Ensure-Directory.Tests.ps1` | Folder create and remove (a drive root is refused), attributes, NTFS grant and revoke, results and `-WhatIf`. Shares, with the SMB cmdlets mocked: explicit access on creation, `RemoveUnlistedAccess`. |
+| `Ensure-Server-Features.Tests.ps1` | Install and uninstall with the ServerManager cmdlets mocked; feature files kept unless `RemoveFeatureFiles` is set. |
 | `Ensure-Certs.Tests.ps1` | Input validation, private-key file lookup, and a `-WhatIf` run on a throwaway PFX (nothing is imported). |
 | `Ensure-AppPool.Tests.ps1`, `Ensure-Website.Tests.ps1` | App pool and site logic, results and `-WhatIf`, with IIS cmdlets mocked: bindings by IP address, `SslFlags`, certificates by thumbprint or subject, `RemoveUnlistedBindings`, virtual directories. |
 
@@ -910,11 +936,13 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 - **Secrets on disk:** tokens are resolved in memory, so the configuration file never holds secrets. The PFX files do: the pipeline's clean-up step deletes them. If you run WinDSC by other means, do the same (see the wrapper in [10.3](#103-alternative-without-azure-devops)). `Convert-Tokens.ps1` does write secrets into the file it resolves.
 - **Secrets on the command line:** pass passwords through environment variables or SecretManagement (`PasswordKey`), never as parameters. `-SvcAccountPwd` is deprecated.
 - **Secrets in logs:** passwords and the values of properties whose name ends in `password` or `key` (for example machine keys) are shown as `(hidden)`. Other token values, such as account names, are shown.
-- **Exportable private keys:** certificates are imported with the `Exportable` flag. Remove it unless you need to export keys.
-- **SMB defaults:** new shares grant `Everyone: Read` unless you revoke it.
-- **Destructive operations:** `Absent` directories are deleted recursively. Drive roots, system folders and the WinDSC folder are refused, but any other folder is deleted, with everything in it. Disabled features are removed from disk with `-Remove`. Protect these through code review.
+- **Private keys** are not exportable unless a certificate sets `"Exportable": true`.
+- **Shares** are created with the configured access only, never `Everyone: Read`. Existing shares keep extra access unless `RemoveUnlistedAccess` is set.
+- **Destructive operations:** `Absent` directories are deleted recursively. Drive roots, system folders and the WinDSC folder are refused, but any other folder is deleted, with everything in it. Feature files are deleted only with `RemoveFeatureFiles`. Protect these through code review.
+- **Hosts file:** host names and IP addresses are checked before they are written, and the file is backed up to `hosts.windsc.bak` before each run that changes it.
 - **Validation is not a security boundary:** it catches mistakes, not malice. Anyone who can change the configuration can still make any change the scripts support.
-- **Secure file download:** the pipeline reads secure files through the REST API with the build identity's token. This bypasses the per-pipeline *secure file authorisation* that the built-in `DownloadSecureFile@1` task enforces. Restrict library permissions accordingly.
+- **Secure files** are downloaded with `DownloadSecureFile@1`, which enforces each file's pipeline authorisation. Authorise only the pipelines that need a certificate.
+- **Exports** replace passwords by tokens, but can still hold other sensitive settings. Review them before committing.
 
 ---
 

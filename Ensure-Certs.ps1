@@ -127,7 +127,7 @@ foreach ($cert in $Config) {
     $certPath = Join-Path $CertificateFolder $cert.SecureFile
 
     if (-not (Test-Path -LiteralPath $certPath)) {
-        Add-WinDSCFailure -Result $result -Message "Certificate file not found at: $certPath. Did the pipeline download it securely?"
+        Add-WinDSCFailure -Result $result -Message "Certificate file not found at: $certPath. In the pipeline, list it in the certificateFiles parameter; when running by hand, put it in the Certificates folder or pass -CertificateFolder."
         Complete-WinDSCResult -Result $result
         continue
     }
@@ -149,13 +149,7 @@ foreach ($cert in $Config) {
     $certObj = $null
 
     try {
-        $keyFlags =
-            if ($isMachineStore) {
-                [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::MachineKeySet
-            }
-            else {
-                [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet
-            }
+        $keyFlags = Get-WinDSCKeyStorageFlag -MachineStore:$isMachineStore
 
         # First read the PFX without persisting its key, to learn the thumbprint and check
         # the password. Loading it with PersistKeySet writes a new private key file every
@@ -173,14 +167,15 @@ foreach ($cert in $Config) {
         $existing = $store.Certificates | Where-Object { $_.Thumbprint -eq $thumbprint }
 
         if (-not $existing) {
+            # The private key is not exportable unless the certificate says so (review V5).
+            $exportable = $cert.Exportable -eq $true
             if ($PSCmdlet.ShouldProcess("$storeLocation\My", "Install certificate $thumbprint from $($cert.SecureFile)")) {
-                $persistFlags = $keyFlags `
-                    -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet `
-                    -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
+                $persistFlags = Get-WinDSCKeyStorageFlag -MachineStore:$isMachineStore -Persist -Exportable:$exportable
                 $certObj = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($certPath, $certPassword, $persistFlags)
                 $store.Add($certObj)
             }
-            Add-WinDSCChange -Result $result -Description "Installed certificate in $storeLocation\My"
+            $keyNote = if ($exportable) { 'exportable private key' } else { 'private key not exportable' }
+            Add-WinDSCChange -Result $result -Description "Installed certificate in $storeLocation\My ($keyNote)"
         } else {
             Write-Verbose "Certificate ($thumbprint) is already installed."
         }

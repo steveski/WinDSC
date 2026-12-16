@@ -15,6 +15,7 @@ Describe 'Ensure-Hosts.ps1' {
 
     BeforeEach {
         $hostsFile = Join-Path $TestDrive 'hosts'
+        Remove-Item -LiteralPath "$hostsFile.windsc.bak" -ErrorAction SilentlyContinue
         Set-Content -Path $hostsFile -Value @(
             '# sample hosts file',
             "127.0.0.1`tlocalhost",
@@ -92,5 +93,40 @@ Describe 'Ensure-Hosts.ps1' {
 
         Get-Content $hostsFile -Raw | Should -Be $before
         $WinDSCRunResults[0].Changes[0] | Should -Be 'Change the IP address of site1.local from 10.0.0.5 to 10.1.1.1'
+    }
+
+    Context 'host names and backup (review V11)' {
+
+        It 'rejects a host name that would corrupt the line: <name>' -TestCases @(
+            @{ name = 'evil.local other.local' }
+            @{ name = 'evil.local#x' }
+            @{ name = '-bad.local' }
+            @{ name = ('a' * 64) + '.local' }
+        ) {
+            $before = Get-Content $hostsFile -Raw
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            Invoke-EnsureHosts @([pscustomobject]@{ HostName = $name; IpAddress = '10.1.1.1' })
+            Get-Content $hostsFile -Raw | Should -Be $before
+            $WinDSCRunResults[0].Status | Should -Be 'Failed'
+        }
+
+        It 'accepts ordinary host names' {
+            Invoke-EnsureHosts @([pscustomobject]@{ HostName = 'api_v2.site-1.local'; IpAddress = '10.1.1.1' })
+            Get-HostsLines | Should -Contain "10.1.1.1`tapi_v2.site-1.local"
+        }
+
+        It 'copies the file to hosts.windsc.bak before the first change, once per run' {
+            $before = Get-Content $hostsFile -Raw
+            Invoke-EnsureHosts @([pscustomobject]@{ HostName = 'a.local'; IpAddress = '10.1.1.1' }, [pscustomobject]@{ HostName = 'b.local'; IpAddress = '10.1.1.2' })
+
+            Get-Content "$hostsFile.windsc.bak" -Raw | Should -Be $before
+            Get-HostsLines | Should -Contain "10.1.1.2`tb.local"
+        }
+
+        It 'makes no backup when nothing changes, or under -WhatIf' {
+            Invoke-EnsureHosts @([pscustomobject]@{ HostName = 'site1.local'; IpAddress = '10.0.0.5' })
+            & $script -Config ([pscustomobject]@{ Hosts = @([pscustomobject]@{ HostName = 'x.local'; IpAddress = '10.1.1.1' }) }) -HostsFilePath $hostsFile -WhatIf 6>$null
+            Test-Path "$hostsFile.windsc.bak" | Should -BeFalse
+        }
     }
 }

@@ -376,3 +376,91 @@ function ConvertFrom-WinDSCBindingInformation {
         [pscustomobject]@{ IPAddress = $Matches.ip; Port = $Matches.port; HostHeader = $Matches.host }
     }
 }
+
+# Key storage flags for importing a PFX. The private key is exportable only when asked
+# for (review V5): an exportable key can be copied off the server by anyone who can
+# read it, while a non-exportable one can only be used where it is.
+function Get-WinDSCKeyStorageFlag {
+    param (
+        [switch]$MachineStore,
+        [switch]$Persist,
+        [switch]$Exportable
+    )
+
+    $flags = if ($MachineStore) {
+        [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::MachineKeySet
+    } else {
+        [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet
+    }
+    if ($Persist) { $flags = $flags -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet }
+    if ($Exportable) { $flags = $flags -bor [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable }
+    $flags
+}
+
+# True if $Name is a host name that can go in the hosts file: letters, digits, '-' and
+# '_' in dot-separated labels of up to 63 characters, 253 in all (review V11). Rejects
+# spaces, '#' and other characters that would corrupt or comment out a hosts line.
+function Test-WinDSCHostName {
+    param ([string]$Name)
+
+    if ([string]::IsNullOrEmpty($Name) -or $Name.Length -gt 253) { return $false }
+    $label = '[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?'
+    return $Name -match "^$label(?:\.$label)*\.?$"
+}
+
+# Returns a copy of exported settings (hashtables, arrays, objects) in which every value
+# whose name ends in "password" is replaced by a #{Token}# named after where it was
+# found, e.g. #{Pool1_processModel_password}# (review V10). The export can then be
+# used as a configuration: the token is resolved from a secret at apply time.
+# $Redacted collects the token names.
+function Hide-WinDSCExportSecret {
+    param (
+        [AllowNull()]
+        [object]$Value,
+
+        [string]$Prefix,
+
+        [System.Collections.Generic.List[string]]$Redacted
+    )
+
+    if ($null -eq $Value) { return $null }
+
+    if ($Value -is [System.Collections.IDictionary]) {
+        $copy = [ordered]@{}
+        foreach ($key in @($Value.Keys)) {
+            $copy[$key] = Hide-WinDSCExportSecretMember -Name "$key" -Value $Value[$key] -Prefix $Prefix -Redacted $Redacted
+        }
+        return $copy
+    }
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $copy = [ordered]@{}
+        foreach ($property in $Value.PSObject.Properties) {
+            $copy[$property.Name] = Hide-WinDSCExportSecretMember -Name $property.Name -Value $property.Value -Prefix $Prefix -Redacted $Redacted
+        }
+        return [pscustomobject]$copy
+    }
+    if ($Value -is [array] -or $Value -is [System.Collections.IList]) {
+        $items = @()
+        $i = 0
+        foreach ($item in $Value) {
+            $items += , (Hide-WinDSCExportSecret -Value $item -Prefix "${Prefix}_$i" -Redacted $Redacted)
+            $i++
+        }
+        return , $items
+    }
+    return $Value
+}
+
+function Hide-WinDSCExportSecretMember {
+    param ([string]$Name, [object]$Value, [string]$Prefix, [System.Collections.Generic.List[string]]$Redacted)
+
+    $path = if ($Prefix) { "${Prefix}_$Name" } else { $Name }
+    if ($Name -match '(?i)password$' -and $Value -isnot [System.Collections.IDictionary] -and $Value -isnot [System.Management.Automation.PSCustomObject]) {
+        # Empty: nothing to hide. Already a token: hidden before (or never a secret).
+        if ([string]::IsNullOrEmpty("$Value") -or "$Value" -match '^#\{.*\}#$') { return $Value }
+        $token = ($path -replace '[^A-Za-z0-9_]', '_')
+        if ($null -ne $Redacted) { $Redacted.Add($token) }
+        return "#{$token}#"
+    }
+    Hide-WinDSCExportSecret -Value $Value -Prefix $path -Redacted $Redacted
+}

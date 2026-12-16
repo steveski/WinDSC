@@ -162,3 +162,75 @@ Describe 'binding and certificate helpers (review I5)' {
         Get-WinDSCBindingKey -Protocol 'http' -IPAddress '10.0.0.1' -Port 80 -HostHeader 'shop.local' | Should -Not -Be $a
     }
 }
+
+Describe 'certificate key flags (review V5)' {
+
+    It 'does not make the private key exportable unless asked' {
+        $flags = Get-WinDSCKeyStorageFlag -MachineStore -Persist
+        $flags.HasFlag([System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable) | Should -BeFalse
+        $flags.HasFlag([System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::MachineKeySet) | Should -BeTrue
+        $flags.HasFlag([System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet) | Should -BeTrue
+    }
+
+    It 'makes it exportable with -Exportable, in the user store too' {
+        $flags = Get-WinDSCKeyStorageFlag -Persist -Exportable
+        $flags.HasFlag([System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable) | Should -BeTrue
+        $flags.HasFlag([System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet) | Should -BeTrue
+    }
+
+    It 'is what Ensure-Certs.ps1 uses to import a certificate' {
+        # The import needs a real certificate store, so check the script calls the helper.
+        $text = Get-Content (Join-Path (Split-Path $PSScriptRoot -Parent) 'Ensure-Certs.ps1') -Raw
+        $text | Should -Match 'Get-WinDSCKeyStorageFlag -MachineStore:\$isMachineStore -Persist -Exportable:\$exportable'
+        $text | Should -Not -Match 'X509KeyStorageFlags\]::Exportable'
+    }
+}
+
+Describe 'Test-WinDSCHostName (review V11)' {
+
+    It 'accepts <name>' -TestCases @(
+        @{ name = 'localhost' }, @{ name = 'site1.local' }, @{ name = 'api_v2.site-1.contoso.com' }, @{ name = 'fqdn.example.com.' }
+    ) {
+        Test-WinDSCHostName -Name $name | Should -BeTrue
+    }
+
+    It 'rejects <name>' -TestCases @(
+        @{ name = '' }, @{ name = 'a b' }, @{ name = 'a#b' }, @{ name = '-a.local' }, @{ name = 'a-.local' }, @{ name = 'a..b' }, @{ name = ('a' * 64) }, @{ name = ((1..60 | ForEach-Object { 'abcd' }) -join '.') }
+    ) {
+        Test-WinDSCHostName -Name $name | Should -BeFalse
+    }
+}
+
+Describe 'Hide-WinDSCExportSecret (review V10)' {
+
+    It 'replaces passwords at any depth by tokens named after their place, and lists them' {
+        $redacted = New-Object System.Collections.Generic.List[string]
+        $pool = [pscustomobject]@{
+            Name             = 'Pool1'
+            AdvancedSettings = @{ processModel = @{ userName = 'DOMAIN\svc'; password = 'P@ss'; identityType = 'SpecificUser' } }
+            Items            = @(@{ Password = 'x' }, @{ other = 1 })
+        }
+        $hidden = Hide-WinDSCExportSecret -Value $pool -Prefix 'Pool1' -Redacted $redacted
+
+        $hidden.AdvancedSettings.processModel.password | Should -Be '#{Pool1_AdvancedSettings_processModel_password}#'
+        $hidden.AdvancedSettings.processModel.userName | Should -Be 'DOMAIN\svc'
+        $hidden.Items[0].Password | Should -Be '#{Pool1_Items_0_Password}#'
+        $hidden.Items[1].other | Should -Be 1
+        @($redacted) | Should -Be @('Pool1_AdvancedSettings_processModel_password', 'Pool1_Items_0_Password')
+        ($hidden | ConvertTo-Json -Depth 10) | Should -Not -Match 'P@ss'
+    }
+
+    It 'leaves empty passwords and existing tokens alone' {
+        $redacted = New-Object System.Collections.Generic.List[string]
+        $hidden = Hide-WinDSCExportSecret -Value @{ password = ''; anonPassword = '#{Anon}#' } -Prefix 'S' -Redacted $redacted
+        $hidden.password | Should -Be ''
+        $hidden.anonPassword | Should -Be '#{Anon}#'
+        $redacted.Count | Should -Be 0
+    }
+
+    It 'does not change the original' {
+        $original = @{ password = 'secret' }
+        $null = Hide-WinDSCExportSecret -Value $original -Prefix 'S'
+        $original.password | Should -Be 'secret'
+    }
+}

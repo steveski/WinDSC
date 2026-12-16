@@ -19,6 +19,13 @@
 
 .PARAMETER AsJson
     Switch. If provided, exports the configuration as a structured JSON object mimicking MachineConfiguration.json.
+
+.NOTES
+    Passwords (any setting whose name ends in "password", such as an app pool's
+    processModel.password, which IIS returns decrypted) are replaced by #{Token}#
+    placeholders, e.g. #{Pool1_processModel_password}#, and listed at the end. Store
+    the real values as secrets under those names (see docs/USER_GUIDE.md section 7).
+    With -OutputFile the export is written only to the file, not to the console.
 #>
 [CmdletBinding()]
 param (
@@ -37,6 +44,7 @@ if (-not (Get-Module -Name WebAdministration -ListAvailable)) {
     return
 }
 Import-Module WebAdministration
+. (Join-Path $PSScriptRoot 'WinDSC.Common.ps1')
 
 if (-not (Test-Path "IIS:\Sites\$SiteName")) {
     Write-Error "Website '$SiteName' does not exist in IIS."
@@ -212,6 +220,29 @@ foreach ($p in $associatedPools) {
 }
 
 
+# --- Replace passwords by tokens (review V10) ---
+$redacted = New-Object System.Collections.Generic.List[string]
+# Applications first, under their own names; the site then holds the redacted copies.
+$appsArray = @($appsArray | ForEach-Object { Hide-WinDSCExportSecret -Value $_ -Prefix "${SiteName}_$($_.Name)" -Redacted $redacted })
+if ($appsArray.Count -gt 0) { $siteFormatted["WebApps"] = $appsArray }
+$siteFormatted = Hide-WinDSCExportSecret -Value $siteFormatted -Prefix $SiteName -Redacted $redacted
+$poolsArray = @($poolsArray | ForEach-Object { Hide-WinDSCExportSecret -Value $_ -Prefix $_.Name -Redacted $redacted })
+
+# The console (and with it transcripts and pipeline logs) gets the export only when it
+# is not written to a file.
+function Write-Export {
+    param ([string]$Text, [string]$Kind, [string]$Path)
+    if ($Path) {
+        $Text | Out-File -FilePath $Path -Encoding utf8
+        Write-Host "$Kind exported to $Path" -ForegroundColor Green
+    } else {
+        Write-Host $Text -ForegroundColor Cyan
+    }
+    if ($redacted.Count -gt 0) {
+        Write-Warning ("{0} password(s) were replaced by tokens: {1}. Store the values as secrets under these names before applying the configuration." -f $redacted.Count, (($redacted | ForEach-Object { "#{$_}#" }) -join ', '))
+    }
+}
+
 # --- Output Formatting ---
 if ($AsJson) {
     # Structure roughly matching MachineConfiguration.json
@@ -222,13 +253,7 @@ if ($AsJson) {
     }
     
     $output = $jsonExport | ConvertTo-Json -Depth 10
-    
-    Write-Host $output -ForegroundColor Cyan
-    
-    if ($OutputFile) {
-        $output | Out-File -FilePath $OutputFile -Encoding utf8
-        Write-Host "JSON exported to $OutputFile" -ForegroundColor Green
-    }
+    Write-Export -Text $output -Kind 'JSON' -Path $OutputFile
 } 
 else {
     # Raw Text Dump Mode
@@ -247,10 +272,5 @@ else {
     $output += "`n`n---- APPLICATION POOLS ----`n"
     $output += ($poolsArray | ConvertTo-Json -Depth 10)
     
-    Write-Host $output -ForegroundColor Cyan
-    
-    if ($OutputFile) {
-        $output | Out-File -FilePath $OutputFile -Encoding utf8
-        Write-Host "Raw Text exported to $OutputFile" -ForegroundColor Green
-    }
+    Write-Export -Text $output -Kind 'Raw text' -Path $OutputFile
 }

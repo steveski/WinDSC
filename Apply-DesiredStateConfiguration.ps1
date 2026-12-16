@@ -34,6 +34,11 @@
     Optional path of a JSON file to write the run's results to, for example a pipeline
     artifact or a drift report from a scheduled run. Written under -WhatIf too.
 
+.PARAMETER CertificateFolder
+    Folder that holds the PFX files named by each certificate's SecureFile. Defaults to
+    the Certificates folder next to this script. The pipeline passes the folder where
+    DownloadSecureFile@1 put them.
+
 .PARAMETER SkipValidation
     Apply the configuration without validating it first. Only for when the validation
     reports a problem that you know is wrong; please report it.
@@ -77,6 +82,9 @@ param (
     [Parameter(Mandatory = $false)]
     [string]$ResultPath,
 
+    [Parameter(Mandatory = $false)]
+    [string]$CertificateFolder,
+
     [switch]$SkipValidation,
 
     [switch]$Help
@@ -84,12 +92,13 @@ param (
 )
 
 function Show-Usage {
-    Write-Host "Usage: .\Apply-DesiredStateConfiguration.ps1 [-ConfigurationPath <path>] [-ResultPath <file>] [-WhatIf] [-SkipValidation] [-Help]"
+    Write-Host "Usage: .\Apply-DesiredStateConfiguration.ps1 [-ConfigurationPath <path>] [-ResultPath <file>] [-CertificateFolder <folder>] [-WhatIf] [-SkipValidation] [-Help]"
     Write-Host ""
     Write-Host "Parameters:"
     Write-Host "  -ConfigurationPath  Path to the JSON configuration file. Default: .\MachineConfiguration.json"
     Write-Host "  -SvcAccount         Deprecated: use IdentityName and PasswordKey on each app pool."
     Write-Host "  -ResultPath         Also write the results to this JSON file."
+    Write-Host "  -CertificateFolder  Folder with the PFX files. Default: Certificates next to this script."
     Write-Host "  -WhatIf             Show what would change, without changing anything."
     Write-Host "  -SkipValidation     Do not validate the configuration first (not recommended)."
     Write-Host "  -Help               Show this usage message."
@@ -262,7 +271,9 @@ foreach ($configBlock in $configData) {
         # 2. Apply Certificates (before the sites, so https bindings can use them)
         if ($configBlock.Certificates) {
             Write-Host "Processing Certificates..." -ForegroundColor Cyan
-            Invoke-WinDSCStep -ScriptName 'Ensure-Certs.ps1' -Parameters @{ Config = @($configBlock.Certificates) } -Resource 'Certificate' -Name '(all)'
+            $certificateParameters = @{ Config = @($configBlock.Certificates) }
+            if ($CertificateFolder) { $certificateParameters.CertificateFolder = $CertificateFolder }
+            Invoke-WinDSCStep -ScriptName 'Ensure-Certs.ps1' -Parameters $certificateParameters -Resource 'Certificate' -Name '(all)'
         }
 
         # 3. Apply Directories

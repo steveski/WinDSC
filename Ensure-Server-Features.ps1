@@ -5,7 +5,9 @@
 .DESCRIPTION
     Checks the installation state of specified Windows Server Features.
     If a feature should be enabled and is not, it is installed.
-    If a feature should be disabled and is, it is uninstalled.
+    If a feature should be disabled and is, it is uninstalled. Its files are kept, so it
+    can be installed again without installation media, unless the block sets
+    "RemoveFeatureFiles": true (Uninstall-WindowsFeature -Remove).
 
 .PARAMETER Config
     A hashtable or custom object containing 'EnabledFeatures' and 'DisabledFeatures' arrays.
@@ -76,8 +78,12 @@ foreach ($feature in $disabled) {
         if (-not $state) {
             Add-WinDSCFailure -Result $result -Message "Feature '$feature' does not exist."
         } elseif ($state.InstallState -eq "Installed") {
-            if ($PSCmdlet.ShouldProcess($feature, "Uninstall Windows feature and remove its files")) {
-                $uninstallResult = Uninstall-WindowsFeature -Name $feature -Remove -ErrorAction Stop
+            # -Remove deletes the feature's files from the side-by-side store, so installing
+            # it again needs installation media: only when asked for (review V12).
+            $removeFiles = $Config.RemoveFeatureFiles -eq $true
+            $action = if ($removeFiles) { "Uninstall Windows feature and remove its files" } else { "Uninstall Windows feature" }
+            if ($PSCmdlet.ShouldProcess($feature, $action)) {
+                $uninstallResult = Uninstall-WindowsFeature -Name $feature -Remove:$removeFiles -ErrorAction Stop
                 if ($uninstallResult -and -not $uninstallResult.Success) {
                     throw "Uninstall-WindowsFeature did not succeed (exit code $($uninstallResult.ExitCode))."
                 }
@@ -85,7 +91,8 @@ foreach ($feature in $disabled) {
                     Write-Warning "Feature '$feature' needs a restart to finish uninstalling."
                 }
             }
-            Add-WinDSCChange -Result $result -Description "Uninstalled feature"
+            $description = if ($removeFiles) { "Uninstalled feature and removed its files" } else { "Uninstalled feature" }
+            Add-WinDSCChange -Result $result -Description $description
         } else {
             Write-Verbose "Feature already disabled: $feature"
         }
