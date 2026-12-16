@@ -20,6 +20,15 @@ parameters:
   type: boolean
   default: false
 
+# Restart each server at the end of its deployment when a change needs it (a Windows
+# feature that reports RestartNeeded), 60 seconds after the apply step, so the job can
+# finish first. Off: a needed restart is reported in the log and as the variable
+# WinDSCRestartNeeded=true, and nothing restarts.
+- name: allowReboot
+  displayName: 'Restart servers when a change needs it'
+  type: boolean
+  default: false
+
 # Secure files (Pipelines > Library > Secure files) to download for the Certificates of
 # the configuration: every SecureFile that is installed (Ensure Present) must be listed.
 # The build checks this. They are downloaded with DownloadSecureFile@1, so each file
@@ -35,12 +44,6 @@ parameters:
 variables:
 - name: ArtifactName
   value: 'Server DSC Scripts'
-
-- name: DevOpsProjectname
-  value: 'Some Cool and Groovy Project'
-
-- name: buildDefinitionNmaeToDeploy
-  value: ''
 
 #######################
 stages:
@@ -109,14 +112,20 @@ stages:
           Copy-Item -Path '$(Build.SourcesDirectory)/MachineConfiguration.schema.json' -Destination '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/MachineConfiguration.json' -Destination '${{ parameters.publishPath }}' -Recurse -Force
   
-    - task: PublishPipelineArtifact@2
+    # Published on every branch: the Deploy stage of the same run downloads it. Which
+    # branches may change servers is decided by the Deploy stage's condition (review B24).
+    - task: PublishPipelineArtifact@1
       displayName: 'Publish Build Artifacts'
-      condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
       inputs:
-        path: '${{ parameters.publishPath }}'
-        artifactName: $(ArtifactName)
+        targetPath: '${{ parameters.publishPath }}'
+        artifact: '$(ArtifactName)'
+        publishLocation: 'pipeline'
 
+# Changes servers only from main. A WhatIf (plan) run may come from any branch, as it
+# changes nothing. Protect the environments with approvals and checks as well.
 - stage: Deploy
+  dependsOn: DeployArtifacts
+  condition: and(succeeded(), or(eq(variables['Build.SourceBranch'], 'refs/heads/main'), eq('${{ parameters.whatIf }}', 'true')))
   variables:
     - group: ServiceAccounts${{ parameters.environment }}${{ parameters.serverGroup }}
     - group: AbsentCertificate
@@ -135,18 +144,16 @@ stages:
         maxParallel: 100%
         deploy:
           steps:
+          # The artifact of this run (review B24). download: none turns off the deployment
+          # job's automatic download to $(Pipeline.Workspace), so it is downloaded once,
+          # to the working directory.
+          - download: none
+
           - task: DownloadPipelineArtifact@2
             displayName: 'Download Build Artifacts'
             inputs:
-              project: '$(DevOpsProjectname)'
-              buildType: 'specific'
-              buildId: '$(Build.BuildId)'
-              definition: '$(buildDefinitionNmaeToDeploy)'
-              specificBuildWithTriggering: true
-              buildVersionToDownload: 'specific'
-              allowPartiallySucceededBuilds: false
-              allowFailedBuilds: false
-              artifactName: $(ArtifactName)
+              buildType: 'current'
+              artifactName: '$(ArtifactName)'
               targetPath: '$(workingDirectory)'
 
           # One task per certificate file. DownloadSecureFile@1 enforces the secure file's
@@ -170,6 +177,7 @@ stages:
               arguments: >
                 -ConfigurationPath "$(workingDirectory)/MachineConfiguration.json"
                 -CertificateFolder "$(Agent.TempDirectory)"
+                -AllowReboot:$${{ parameters.allowReboot }}
                 -WhatIf:$${{ parameters.whatIf }}
             # The script resolves #{Name}# tokens in memory, from environment variables,
             # and never writes them to disk. Non-secret pipeline variables are available

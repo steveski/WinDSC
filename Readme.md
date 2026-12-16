@@ -73,6 +73,7 @@ Sets the Windows OS Time Zone.
 ### `EnabledFeatures` / `DisabledFeatures` (Array of Strings)
 Manages ServerManager Windows Features/Roles actively.
 - Valid values are canonical Windows Feature names (e.g., `"Web-Static-Content"`, `"DHCP"`, `"Web-WebServer"`).
+- A change that needs a restart is reported at the end of the run. Add `-AllowReboot` to `Apply-DesiredStateConfiguration.ps1` (or tick `allowReboot` in the pipeline) to restart the server 60 seconds after the run.
 
 ### `Hosts` (Array of Objects)
 Defines local DNS overrides appended to or removed from `%windir%\system32\drivers\etc\hosts`.

@@ -186,7 +186,7 @@ Website 'App1': Failed
 1 changed, 1 unchanged, 1 failed.
 ```
 
-Use `-ResultPath <file>` to also write the results as JSON, for example to keep them as a pipeline artifact or to collect drift reports from a scheduled run.
+Use `-ResultPath <file>` to also write the results as JSON, for example to keep them as a pipeline artifact or to collect drift reports from a scheduled run. The report includes `RestartNeeded` (see [4.5](#45-restarts)).
 
 ### 4.3 WhatIf: see what would change
 
@@ -245,6 +245,21 @@ To check a file **without applying it**, for example after editing it or in a bu
 It exits 1 if there are errors. It needs no administrator rights and does not resolve tokens: a value that still holds a `#{Name}#` token is not checked against the allowed values. The same checks then run again on the server, after the tokens are resolved.
 
 If the validation reports a problem you are sure is wrong, `-SkipValidation` applies the configuration without it. Please report the case so the schema or rule can be fixed.
+
+### 4.5 Restarts
+
+Some changes need a restart to finish: today, installing or removing a Windows feature that reports `RestartNeeded`. WinDSC then:
+
+- marks the resource in the summary (`restart needed to finish`) and in the `-ResultPath` report (`RestartNeeded` on the resource and for the run);
+- ends with a warning that names the resources;
+- in Azure DevOps, sets the variable `WinDSCRestartNeeded` to `true` for the job's later steps;
+- with **`-AllowReboot`**, restarts the server `-RebootDelaySeconds` (default 60) seconds after the run, so that the rest of the run and of the pipeline job can finish. The restart is logged as a planned restart for an application installation.
+
+```powershell
+.\Apply-DesiredStateConfiguration.ps1 -AllowReboot -RebootDelaySeconds 120
+```
+
+The restart happens even when another resource failed, because the restart may be what that resource needs. Under `-WhatIf` nothing restarts. A restart that was already pending before the run (from Windows servicing, Windows Update or pending file renames) is reported at the start, but does not trigger a restart.
 
 ---
 
@@ -333,7 +348,8 @@ Windows feature names, as listed by `Get-WindowsFeature`.
 - Enabled features are installed with `-IncludeManagementTools`.
 - Disabled features are uninstalled. Their files stay in the component store, so the feature can be installed again without media.
 - `"RemoveFeatureFiles": true` on the block also deletes those files (`Uninstall-WindowsFeature -Remove`). Installing the feature again then needs installation media or Windows Update access. Use it only to reduce the attack surface or disk use on purpose.
-- If a feature change needs a reboot, WinDSC does **not** restart the server. Check the output and schedule a reboot yourself.
+- If a feature change needs a restart, the feature is marked in the summary (`restart needed to finish`) and in the `-ResultPath` report (`RestartNeeded`), and the run ends with a warning. WinDSC restarts the server only when run with **`-AllowReboot`** (see [4.5](#45-restarts)).
+- A restart already pending before the run (Windows servicing, Windows Update, pending file renames) is reported at the start, because feature changes can fail until the server restarts.
 
 ### 6.6 `IISServerAdvancedSettings` — *object, or array of objects*
 
@@ -351,6 +367,8 @@ Server-wide settings written to the .NET **root `web.config`** (`MACHINE/WEBROOT
 ```
 
 Keys without `/` are skipped and reported as `Failed`.
+
+`MACHINE/WEBROOT` is the root `web.config` of the running PowerShell's bitness only: `Framework64\v4.0.30319\Config\web.config` from 64-bit PowerShell. App pools with `Enable32BitAppOnWin64` read the 32-bit one, `Framework\v4.0.30319\Config\web.config`. So the settings are written to **both**. The other file is edited as XML: it is compared first, backed up to `web.config.windsc.bak` before the first change, and saved once. Only element paths can be written to it. A path with a condition (`add[@name='x']`), a collection value or an encrypted section is reported as `Failed` for that file, and must be set there by hand.
 
 ### 6.7 `Directories` — *array of object*
 
@@ -708,7 +726,7 @@ Remove-Item Env:\TheApp_Dev
 
 ## 9. Azure DevOps pipeline integration
 
-> **Important:** read the "Pipeline" items in [section 13](#13-known-limitations) before using `Apply-DesiredStateConfiguration.yml`. As committed, it needs several corrections before it will run end to end.
+> **Important:** the pipeline has been reviewed but not run end to end in this repository's tests. Queue a **whatIf** run against a test environment first.
 
 ### 9.1 What the pipeline does
 
@@ -716,11 +734,11 @@ Remove-Item Env:\TheApp_Dev
 |---|---|
 | **DeployArtifacts → Generate: tests** | Downloads Pester 5 and PSScriptAnalyzer into the agent's temp folder, runs `tests\Invoke-Tests.ps1`, and publishes the results to the run's *Tests* tab. Any failure stops the build, so nothing is deployed. |
 | **DeployArtifacts → Generate: validate** | Runs `Test-MachineConfiguration.ps1` on `MachineConfiguration.json`, with `-CertificateFile` set to the `certificateFiles` parameter. An error, including a certificate whose file is not in `certificateFiles`, stops the build, so an invalid configuration never reaches a server. |
-| **DeployArtifacts → Generate: package** | Copies the scripts, the schema and `MachineConfiguration.json` into a folder and publishes them as the pipeline artifact `Server DSC Scripts`. It publishes only on `refs/heads/main`. |
-| **Deploy** (deployment job, `rolling`, `maxParallel: 100%`) | Runs on **every VM** in environment `<environment>-<serverGroup>`: |
-| 1. Download artifact | Into `$(Pipeline.Workspace)/$(Build.DefinitionName)`. |
+| **DeployArtifacts → Generate: package** | Copies the scripts, the schema and `MachineConfiguration.json` into a folder and publishes them as the pipeline artifact `Server DSC Scripts`. It publishes on every branch. |
+| **Deploy** (deployment job, `rolling`, `maxParallel: 100%`) | Runs on **every VM** in environment `<environment>-<serverGroup>`. Only for runs of `main`, or for **whatIf** runs of any branch (they change nothing): |
+| 1. Download artifact | The artifact of the same run (`buildType: current`), into `$(Pipeline.Workspace)/$(Build.DefinitionName)`. |
 | 2. Download secure files | One `DownloadSecureFile@1` task per file in the `certificateFiles` parameter. The task enforces the secure file's pipeline authorisation, saves the file in `$(Agent.TempDirectory)` and deletes it when the job ends. |
-| 3. Apply | Runs the orchestrator with `-CertificateFolder $(Agent.TempDirectory)`. It resolves the tokens in memory. Token values, app pool passwords and certificate passwords come from pipeline variables, passed through the step's `env:` block, never on the command line. The step fails if a token has no value, the configuration is not valid, or any resource fails (exit code 1). The log ends with the summary. |
+| 3. Apply | Runs the orchestrator with `-CertificateFolder $(Agent.TempDirectory)`, and `-AllowReboot` when the `allowReboot` parameter is ticked. It resolves the tokens in memory. Token values, app pool passwords and certificate passwords come from pipeline variables, passed through the step's `env:` block, never on the command line. The step fails if a token has no value, the configuration is not valid, or any resource fails (exit code 1). The log ends with the summary. |
 | 4. Clean up | Always deletes the downloaded `MachineConfiguration.json` (which holds no secrets), and a `Certificates\` folder if there is one. |
 
 ### 9.2 Parameters
@@ -730,7 +748,8 @@ Remove-Item Env:\TheApp_Dev
 | `environment` | `Dev` | Selects the variable group and the ADO Environment. |
 | `serverGroup` | `internal` | Selects the variable group and the ADO Environment. |
 | `publishPath` | `$(Build.ArtifactStagingDirectory)/Publish` | Staging folder for the artifact. |
-| `whatIf` | `false` | Plan run: every server reports what would change, and nothing is changed. Read the summary in each server's *Apply* log. |
+| `whatIf` | `false` | Plan run: every server reports what would change, and nothing is changed. Read the summary in each server's *Apply* log. Can be queued from any branch. |
+| `allowReboot` | `false` | Restart a server 60 seconds after its apply step when a change needs it. Off: the need is reported in the log, and the job sets the variable `WinDSCRestartNeeded=true`. See [4.5](#45-restarts). |
 | `certificateFiles` | `[TheApp_Dev.pfx]` | The secure files to download: every `SecureFile` of a certificate to install. All of them are downloaded to every server of the run, and deleted after the job. Set the default to your own list, or pass it when queuing. |
 
 ### 9.3 One-time setup
@@ -748,7 +767,7 @@ Remove-Item Env:\TheApp_Dev
    - `AbsentCertificate`: `AbsentCertThumbprint_<Name>` for each certificate to remove.
    - Authorise both groups for the pipeline.
 4. **Secure files** (*Pipelines → Library → Secure files*): upload each PFX with the exact name used in `SecureFile`, and list it in the `certificateFiles` parameter. On the first run, Azure DevOps asks you to **authorise** the pipeline to use each file (or authorise it in the secure file's *Pipeline permissions*). Only authorised pipelines can download it.
-5. **Pipeline variables:** set `DevOpsProjectname` (and `buildDefinitionNmaeToDeploy` if you keep the `specific` download mode) to match your project.
+5. **Branches:** the Deploy stage changes servers only for runs of `main`. Protect `main` with branch policies, and add approvals to the production environments.
 
 ### 9.4 Secret variables and environment mapping
 
@@ -912,6 +931,7 @@ The repository includes automated tests for the **scripts**, not for your config
 | `WinDSC.Validation.Tests.ps1` | The schema and the validation rules: types, required and allowed values, unknown properties, protected folders, duplicates, bindings and pool references. The sample configuration has no issues. |
 | `ScriptAnalyzer.Tests.ps1` | Every script parses. The product scripts pass PSScriptAnalyzer with `PSScriptAnalyzerSettings.psd1`. The sample JSON is valid. |
 | `Apply-DesiredStateConfiguration.Tests.ps1` | The orchestrator end to end, on folders under the test folder: exit codes, summary, `-WhatIf`, `-ResultPath`, running from another folder, tokens resolved in memory and missing tokens, validation errors and warnings, `-SkipValidation`. The order of the resources. |
+| `WinDSC.Common.Tests.ps1` (restarts, root web.config) | The restart policy with the restart mocked (report, `-AllowReboot`, `-WhatIf`, pipeline variable), pending-restart detection, and writing settings to a copy of a root `web.config`. |
 | `WinDSC.Common.Tests.ps1` | Secret lookup (environment, SecretManagement), in-memory token resolution, hiding of password and key values. |
 | `Convert-Tokens.Tests.ps1` | Token replacement, `-Values` priority, `-FailOnMissing`, JSON escaping, UTF-8 without BOM. |
 | `Ensure-Hosts.Tests.ps1` | Add, update, remove, idempotency and `-WhatIf`, run against a copy of a hosts file. |
@@ -945,7 +965,7 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 **Functional**
 
 - NTFS rights not in the configuration are never removed. Bindings are removed only with `RemoveUnlistedBindings`.
-- No reboot handling: a feature that needs a restart is reported with a warning only.
+- Restarts are handled for Windows features only. The pipeline's restart happens after a fixed delay. It does not wait for the server to come back, so later steps or stages that need the server must wait for it themselves.
 - `-WhatIf` cannot show the individual settings of a resource that does not exist yet.
 
 ---

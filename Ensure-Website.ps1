@@ -7,6 +7,12 @@
 .PARAMETER Config
     A hashtable or custom object containing the Website configuration, or a hashtable
     with only IISServerAdvancedSettings for the server-wide settings.
+
+    Server-wide settings are written to MACHINE/WEBROOT, the root web.config of the
+    running PowerShell's bitness, and to the other bitness's root web.config
+    (Framework\v4.0.30319\Config\web.config from 64-bit PowerShell), so 32-bit app
+    pools get them too. That file is backed up to web.config.windsc.bak before it is
+    changed.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param (
@@ -266,6 +272,8 @@ function Invoke-VirtualDirectoryList {
 if ($Config.IISServerAdvancedSettings) {
     Write-Verbose "Applying IIS Server Advanced Settings"
     $result = New-WinDSCResult -Resource 'IISServer' -Name 'MACHINE/WEBROOT'
+    # Also written to the other bitness's root web.config (review B22), below.
+    $rootWebSettings = @()
 
     foreach ($adv in @($Config.IISServerAdvancedSettings)) {
         if (-not $adv) { continue }
@@ -289,7 +297,17 @@ if ($Config.IISServerAdvancedSettings) {
 
             $location = @{ PSPath = "MACHINE/WEBROOT"; Filter = $parts.Filter; Name = $parts.Name }
             Set-WinDSCIISProperty -Result $result -Location $location -Value $propValue -Description "server setting $propName"
+            $rootWebSettings += [pscustomobject]@{ Filter = $parts.Filter; Name = $parts.Name; Value = $propValue }
         }
+    }
+
+    # MACHINE/WEBROOT is the root web.config of this PowerShell's bitness only. App pools
+    # of the other bitness (enable32BitAppOnWin64) read the other one, so the settings
+    # (machine keys especially) are written there too.
+    $otherRootWebConfig = Get-WinDSCOtherRootWebConfigPath
+    if ($otherRootWebConfig -and $rootWebSettings.Count -gt 0) {
+        $bitness = if ([Environment]::Is64BitProcess) { '32-bit' } else { '64-bit' }
+        Set-WinDSCRootWebConfig -Result $result -Path $otherRootWebConfig -Settings $rootWebSettings -Label "$bitness root web.config"
     }
 
     Complete-WinDSCResult -Result $result

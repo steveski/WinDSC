@@ -42,6 +42,21 @@ Describe 'Ensure-Server-Features.ps1' {
         $WinDSCRunResults[0].Changes[0] | Should -Match 'removed its files'
     }
 
+    It 'marks a feature that needs a restart, installing or uninstalling (review I7)' {
+        Mock Get-WindowsFeature { [pscustomobject]@{ Name = $Name; InstallState = 'Available' } } -ParameterFilter { $Name -eq 'Web-Server' }
+        Mock Install-WindowsFeature { [pscustomobject]@{ Success = $true; RestartNeeded = 'Yes' } }
+        Mock Uninstall-WindowsFeature { [pscustomobject]@{ Success = $true; RestartNeeded = 'Yes' } }
+        & $script -Config ([pscustomobject]@{ EnabledFeatures = @('Web-Server'); DisabledFeatures = @('Telnet-Client') }) -WarningVariable warnings -WarningAction SilentlyContinue
+
+        @($WinDSCRunResults | Where-Object { $_.RestartNeeded }).Count | Should -Be 2
+        "$warnings" | Should -Match "Feature 'Web-Server' needs a restart to finish installing"
+    }
+
+    It 'does not mark a feature that needs no restart' {
+        & $script -Config ([pscustomobject]@{ DisabledFeatures = @('Telnet-Client') })
+        $WinDSCRunResults[0].RestartNeeded | Should -BeFalse
+    }
+
     It 'changes nothing under -WhatIf' {
         & $script -Config ([pscustomobject]@{ DisabledFeatures = @('Telnet-Client'); RemoveFeatureFiles = $true }) -WhatIf
 

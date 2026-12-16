@@ -39,7 +39,26 @@ function New-WinDSCResult {
         Status     = 'Unchanged'
         Changes    = New-Object System.Collections.Generic.List[string]
         Errors     = New-Object System.Collections.Generic.List[string]
+        # A change to this resource needs a restart to finish (review I7).
+        RestartNeeded = $false
     }
+}
+
+# Records that the resource needs a restart to finish, and shows why.
+function Set-WinDSCRestartNeeded {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'Changes an in-memory object only.')]
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [object]$Result,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Reason
+    )
+
+    $Result.RestartNeeded = $true
+    Write-Warning $Reason
 }
 
 # Records a change. Call it whether or not ShouldProcess allowed the change, so that a
@@ -479,4 +498,183 @@ function Hide-WinDSCExportSecretMember {
         return "#{$token}#"
     }
     Hide-WinDSCExportSecret -Value $Value -Prefix $path -Redacted $Redacted
+}
+
+# --- Restarts (review I7) ----------------------------------------------------------
+
+# Why a restart is already pending, from before this run: Windows servicing, Windows
+# Update or file renames waiting for the next start. Installing features can fail until
+# the server restarts. Returns the reasons (none when no restart is pending).
+function Get-WinDSCPendingRestart {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param ()
+
+    $reasons = @()
+    if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') {
+        $reasons += 'Windows servicing (Component Based Servicing)'
+    }
+    if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') {
+        $reasons += 'Windows Update'
+    }
+    $renames = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue
+    if ($renames -and $renames.PendingFileRenameOperations) {
+        $reasons += 'file renames waiting for a restart'
+    }
+    $reasons
+}
+
+# Restarts the server after a delay, so that the pipeline step and the clean-up step
+# can finish first, with a planned "application installation" reason in the event log.
+function Restart-WinDSCComputer {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param (
+        [ValidateRange(0, 3600)]
+        [int]$DelaySeconds = 60,
+
+        [string]$Reason = 'WinDSC: restart to finish configuration changes'
+    )
+
+    if ($PSCmdlet.ShouldProcess($env:COMPUTERNAME, "Restart in $DelaySeconds seconds")) {
+        $comment = if ($Reason.Length -gt 500) { $Reason.Substring(0, 500) } else { $Reason }
+        & (Join-Path $env:windir 'System32\shutdown.exe') /r /t $DelaySeconds /d p:4:2 /c $comment
+        if ($LASTEXITCODE -ne 0) { throw "shutdown.exe exited with code $LASTEXITCODE." }
+    }
+}
+
+# After a run: reports the resources that need a restart, sets the Azure DevOps job
+# variable WinDSCRestartNeeded=true when running in a pipeline, and with -AllowReboot
+# restarts the server after -DelaySeconds. Returns the resources that need a restart.
+function Invoke-WinDSCRestartPolicy {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    [OutputType([string[]])]
+    param (
+        [AllowEmptyCollection()]
+        [object[]]$Results = @(),
+
+        [switch]$AllowReboot,
+
+        [ValidateRange(0, 3600)]
+        [int]$DelaySeconds = 60
+    )
+
+    $needed = @($Results | Where-Object { $_ -and $_.PSObject.Properties['RestartNeeded'] -and $_.RestartNeeded -eq $true } |
+        ForEach-Object { "{0} '{1}'" -f $_.Resource, $_.Name })
+    if ($needed.Count -eq 0) { return }
+
+    $list = $needed -join ', '
+    if ($env:TF_BUILD) {
+        # Lets the job's later steps act on it.
+        Write-Host '##vso[task.setvariable variable=WinDSCRestartNeeded]true'
+    }
+    if ($AllowReboot) {
+        if ($PSCmdlet.ShouldProcess($env:COMPUTERNAME, "Restart in $DelaySeconds seconds to finish: $list")) {
+            Restart-WinDSCComputer -DelaySeconds $DelaySeconds -Reason "WinDSC: restart to finish $list" -Confirm:$false
+            Write-Warning "The server restarts in $DelaySeconds seconds to finish: $list."
+        }
+    } else {
+        Write-Warning "A restart is needed to finish: $list. Restart the server, or run with -AllowReboot."
+    }
+    $needed
+}
+
+# --- Root web.config of the other bitness (review B22) -------------------------------
+
+# MACHINE/WEBROOT is the root web.config of the running PowerShell's bitness only
+# (Framework64 from 64-bit PowerShell). App pools with enable32BitAppOnWin64 read the
+# Framework (32-bit) one. Returns the path of the other one, or $null when there is
+# none (a 32-bit Windows, or .NET 4 not installed for that bitness).
+function Get-WinDSCOtherRootWebConfigPath {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param ()
+
+    $framework = if ([Environment]::Is64BitProcess) { 'Framework' } else { 'Framework64' }
+    $path = Join-Path $env:windir "Microsoft.NET\$framework\v4.0.30319\Config\web.config"
+    if (Test-Path -LiteralPath $path) { $path } else { $null }
+}
+
+# Writes server-wide settings to a root web.config file directly, as XML: the IIS
+# cmdlets cannot address the other bitness's file. $Settings holds objects with
+# Filter (e.g. system.web/machineKey), Name and Value. Each setting is compared first;
+# when any differs, the file is backed up to <file>.windsc.bak and saved once.
+# Only simple paths (elements, no [@name='...'] predicates) and single values can be
+# written; anything else is reported as a failure.
+function Set-WinDSCRootWebConfig {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param (
+        [Parameter(Mandatory = $true)]
+        [object]$Result,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [object[]]$Settings = @(),
+
+        # For messages, e.g. "32-bit root web.config"
+        [string]$Label = $Path
+    )
+
+    try {
+        $document = New-Object System.Xml.XmlDocument
+        $document.PreserveWhitespace = $true
+        $document.Load($Path)
+    } catch {
+        Add-WinDSCFailure -Result $Result -Message "Could not read the $Label ($Path), so the server-wide settings were not written to it. Error: $_"
+        return
+    }
+
+    $changes = @()
+    foreach ($setting in $Settings) {
+        $description = "server setting $($setting.Filter).$($setting.Name) in the $Label"
+        $value = $setting.Value
+        if ($setting.Filter -match '[\[\]@]' -or $setting.Name -match '[^A-Za-z0-9_.:-]') {
+            Add-WinDSCFailure -Result $Result -Message "Cannot write $description`: only element paths without [@...] conditions can be written to it. Set it there by hand."
+            continue
+        }
+        if ($value -is [System.Collections.IDictionary] -or ($value -is [System.Collections.IEnumerable] -and $value -isnot [string])) {
+            Add-WinDSCFailure -Result $Result -Message "Cannot write $description`: collections can only be set through IIS. Set it there by hand."
+            continue
+        }
+
+        $node = $document.DocumentElement
+        $encrypted = $false
+        foreach ($segment in ($setting.Filter.Trim('/') -split '/')) {
+            $child = $null
+            foreach ($candidate in $node.ChildNodes) {
+                if ($candidate.NodeType -eq [System.Xml.XmlNodeType]::Element -and $candidate.LocalName -eq $segment) { $child = $candidate; break }
+            }
+            if ($null -eq $child) {
+                $child = $document.CreateElement($segment, $node.NamespaceURI)
+                [void]$node.AppendChild($child)
+            }
+            if ($child.HasAttribute('configProtectionProvider')) { $encrypted = $true; break }
+            $node = $child
+        }
+        if ($encrypted) {
+            Add-WinDSCFailure -Result $Result -Message "Cannot write $description`: that section is encrypted."
+            continue
+        }
+
+        $desired = if ($value -is [bool]) { "$value".ToLowerInvariant() } else { "$value" }
+        if ($node.HasAttribute($setting.Name) -and $node.GetAttribute($setting.Name) -eq $desired) {
+            Write-Verbose "$description is already set"
+            continue
+        }
+        $node.SetAttribute($setting.Name, $desired)
+        $shown = if ($setting.Name -match 'password|secret|key$') { '(hidden)' } else { "'$desired'" }
+        $changes += "Set $description to $shown"
+    }
+
+    if ($changes.Count -eq 0) { return }
+    if ($PSCmdlet.ShouldProcess($Path, ($changes -join '; '))) {
+        try {
+            Copy-Item -LiteralPath $Path -Destination "$Path.windsc.bak" -Force -ErrorAction Stop
+            $document.Save($Path)
+        } catch {
+            Add-WinDSCFailure -Result $Result -Message "Could not write the $Label ($Path). Run as Administrator. Error: $_"
+            return
+        }
+    }
+    foreach ($change in $changes) { Add-WinDSCChange -Result $Result -Description $change }
 }

@@ -234,3 +234,167 @@ Describe 'Hide-WinDSCExportSecret (review V10)' {
         $original.password | Should -Be 'secret'
     }
 }
+
+Describe 'Invoke-WinDSCRestartPolicy (review I7)' {
+
+    BeforeEach {
+        # Never restart this machine.
+        Mock Restart-WinDSCComputer {}
+        Mock Write-Host {}
+        $savedTfBuild = $env:TF_BUILD
+        $env:TF_BUILD = $null
+        $feature = New-WinDSCResult -Resource 'Feature' -Name 'Web-Server'
+        $folder = New-WinDSCResult -Resource 'Directory' -Name 'C:\Apps'
+    }
+
+    AfterEach {
+        $env:TF_BUILD = $savedTfBuild
+    }
+
+    It 'does nothing when no resource needs a restart' {
+        $needed = Invoke-WinDSCRestartPolicy -Results @($feature, $folder) -AllowReboot -WarningVariable warnings
+        @($needed).Count | Should -Be 0
+        @($warnings).Count | Should -Be 0
+        Should -Invoke Restart-WinDSCComputer -Times 0 -Exactly
+    }
+
+    It 'reports a needed restart without restarting by default' {
+        Set-WinDSCRestartNeeded -Result $feature -Reason 'x' -WarningAction SilentlyContinue
+        $needed = Invoke-WinDSCRestartPolicy -Results @($feature, $folder) -WarningVariable warnings -WarningAction SilentlyContinue
+        @($needed) | Should -Be @("Feature 'Web-Server'")
+        "$warnings" | Should -Match "A restart is needed to finish: Feature 'Web-Server'. Restart the server, or run with -AllowReboot."
+        Should -Invoke Restart-WinDSCComputer -Times 0 -Exactly
+    }
+
+    It 'restarts after the delay with -AllowReboot' {
+        Set-WinDSCRestartNeeded -Result $feature -Reason 'x' -WarningAction SilentlyContinue
+        Invoke-WinDSCRestartPolicy -Results @($feature) -AllowReboot -DelaySeconds 120 -WarningAction SilentlyContinue | Out-Null
+        Should -Invoke Restart-WinDSCComputer -Times 1 -Exactly -ParameterFilter { $DelaySeconds -eq 120 -and $Reason -match "Feature 'Web-Server'" }
+    }
+
+    It 'does not restart under -WhatIf' {
+        Set-WinDSCRestartNeeded -Result $feature -Reason 'x' -WarningAction SilentlyContinue
+        Invoke-WinDSCRestartPolicy -Results @($feature) -AllowReboot -WhatIf -WarningAction SilentlyContinue | Out-Null
+        Should -Invoke Restart-WinDSCComputer -Times 0 -Exactly
+    }
+
+    It 'sets the pipeline variable WinDSCRestartNeeded in Azure DevOps only' {
+        Set-WinDSCRestartNeeded -Result $feature -Reason 'x' -WarningAction SilentlyContinue
+        Invoke-WinDSCRestartPolicy -Results @($feature) -WarningAction SilentlyContinue | Out-Null
+        Should -Invoke Write-Host -Times 0 -Exactly -ParameterFilter { "$Object" -match 'WinDSCRestartNeeded' }
+
+        $env:TF_BUILD = 'True'
+        Invoke-WinDSCRestartPolicy -Results @($feature) -WarningAction SilentlyContinue | Out-Null
+        Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter { "$Object" -eq '##vso[task.setvariable variable=WinDSCRestartNeeded]true' }
+    }
+}
+
+Describe 'Get-WinDSCPendingRestart (review I7)' {
+
+    It 'lists the reasons a restart is pending' {
+        Mock Test-Path { $true } -ParameterFilter { $LiteralPath -like '*RebootPending' }
+        Mock Test-Path { $false } -ParameterFilter { $LiteralPath -like '*RebootRequired' }
+        Mock Get-ItemProperty { [pscustomobject]@{ PendingFileRenameOperations = @('\??\C:\a', '') } } -ParameterFilter { $Name -eq 'PendingFileRenameOperations' }
+        @(Get-WinDSCPendingRestart) | Should -Be @('Windows servicing (Component Based Servicing)', 'file renames waiting for a restart')
+    }
+
+    It 'returns nothing when no restart is pending' {
+        Mock Test-Path { $false } -ParameterFilter { $LiteralPath -like 'HKLM:*' }
+        Mock Get-ItemProperty { $null } -ParameterFilter { $Name -eq 'PendingFileRenameOperations' }
+        @(Get-WinDSCPendingRestart).Count | Should -Be 0
+    }
+}
+
+Describe 'Set-WinDSCRootWebConfig (review B22)' {
+
+    BeforeEach {
+        $rootWeb = Join-Path $TestDrive 'web.config'
+        Set-Content -LiteralPath $rootWeb -Encoding UTF8 -Value @'
+<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <!-- keep this comment -->
+  <system.web>
+    <machineKey validation="SHA1" />
+    <securityPolicy><trustLevel name="Full" /></securityPolicy>
+  </system.web>
+  <connectionStrings configProtectionProvider="RsaProtectedConfigurationProvider"><EncryptedData /></connectionStrings>
+</configuration>
+'@
+        Remove-Item -LiteralPath "$rootWeb.windsc.bak" -ErrorAction SilentlyContinue
+        $result = New-WinDSCResult -Resource 'IISServer' -Name 'MACHINE/WEBROOT'
+    }
+
+    It 'changes an attribute, creates missing elements, keeps the rest of the file and backs it up' {
+        $settings = @(
+            [pscustomobject]@{ Filter = 'system.web/machineKey'; Name = 'validation'; Value = 'HMACSHA256' },
+            [pscustomobject]@{ Filter = 'system.webServer/httpErrors'; Name = 'existingResponse'; Value = 'Replace' },
+            [pscustomobject]@{ Filter = 'system.web/sessionState'; Name = 'cookieless'; Value = $false }
+        )
+        Set-WinDSCRootWebConfig -Result $result -Path $rootWeb -Settings $settings -Label 'test root web.config'
+
+        $text = Get-Content -LiteralPath $rootWeb -Raw
+        [xml]$written = $text
+        $written.configuration.'system.web'.machineKey.validation | Should -Be 'HMACSHA256'
+        $written.configuration.'system.webServer'.httpErrors.existingResponse | Should -Be 'Replace'
+        $written.configuration.'system.web'.sessionState.cookieless | Should -Be 'false'
+        $text | Should -Match 'keep this comment'
+        $text | Should -Match '<trustLevel name="Full" />'
+        Get-Content -LiteralPath "$rootWeb.windsc.bak" -Raw | Should -Match 'validation="SHA1"'
+        $result.Changes.Count | Should -Be 3
+        $result.Status | Should -Be 'Changed'
+    }
+
+    It 'changes nothing and writes no backup when the values are already set' {
+        $before = Get-Content -LiteralPath $rootWeb -Raw
+        Set-WinDSCRootWebConfig -Result $result -Path $rootWeb -Settings @([pscustomobject]@{ Filter = 'system.web/machineKey'; Name = 'validation'; Value = 'SHA1' })
+        Get-Content -LiteralPath $rootWeb -Raw | Should -Be $before
+        Test-Path -LiteralPath "$rootWeb.windsc.bak" | Should -BeFalse
+        $result.Status | Should -Be 'Unchanged'
+    }
+
+    It 'hides key values in the changes' {
+        Set-WinDSCRootWebConfig -Result $result -Path $rootWeb -Settings @([pscustomobject]@{ Filter = 'system.web/machineKey'; Name = 'decryptionKey'; Value = 'SECRETVALUE' })
+        $result.Changes[0] | Should -Match '\(hidden\)'
+        $result.Changes[0] | Should -Not -Match 'SECRETVALUE'
+    }
+
+    It 'changes nothing under -WhatIf, but reports the change' {
+        $before = Get-Content -LiteralPath $rootWeb -Raw
+        Set-WinDSCRootWebConfig -Result $result -Path $rootWeb -Settings @([pscustomobject]@{ Filter = 'system.web/machineKey'; Name = 'validation'; Value = 'AES' }) -WhatIf
+        Get-Content -LiteralPath $rootWeb -Raw | Should -Be $before
+        $result.Status | Should -Be 'Changed'
+    }
+
+    It 'refuses conditions, collections and encrypted sections, and still writes the rest' {
+        $settings = @(
+            [pscustomobject]@{ Filter = "system.webServer/handlers/add[@name='x']"; Name = 'path'; Value = '*' },
+            [pscustomobject]@{ Filter = 'system.web/x'; Name = 'items'; Value = @('a', 'b') },
+            [pscustomobject]@{ Filter = 'connectionStrings/add'; Name = 'name'; Value = 'Db' },
+            [pscustomobject]@{ Filter = 'system.web/machineKey'; Name = 'validation'; Value = 'HMACSHA256' }
+        )
+        Set-WinDSCRootWebConfig -Result $result -Path $rootWeb -Settings $settings -WarningAction SilentlyContinue
+
+        $result.Errors.Count | Should -Be 3
+        $result.Errors[2] | Should -Match 'encrypted'
+        ([xml](Get-Content -LiteralPath $rootWeb -Raw)).configuration.'system.web'.machineKey.validation | Should -Be 'HMACSHA256'
+    }
+
+    It 'reports a file that cannot be read' {
+        Set-WinDSCRootWebConfig -Result $result -Path (Join-Path $TestDrive 'missing.config') -Settings @([pscustomobject]@{ Filter = 'a'; Name = 'b'; Value = 'c' }) -WarningAction SilentlyContinue
+        $result.Status | Should -Be 'Failed'
+    }
+}
+
+Describe 'Get-WinDSCOtherRootWebConfigPath (review B22)' {
+
+    It 'names the root web.config of the other bitness' {
+        Mock Test-Path { $true }
+        $expected = if ([Environment]::Is64BitProcess) { '\Microsoft.NET\Framework\v4.0.30319\Config\web.config' } else { '\Microsoft.NET\Framework64\v4.0.30319\Config\web.config' }
+        Get-WinDSCOtherRootWebConfigPath | Should -Be (Join-Path $env:windir $expected.TrimStart('\'))
+    }
+
+    It 'returns nothing when that file does not exist' {
+        Mock Test-Path { $false }
+        Get-WinDSCOtherRootWebConfigPath | Should -BeNullOrEmpty
+    }
+}

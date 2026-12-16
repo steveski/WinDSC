@@ -2,6 +2,8 @@
 
 BeforeAll {
     $script = Join-Path (Split-Path $PSScriptRoot -Parent) 'Ensure-Website.ps1'
+    # Loaded so its functions can be mocked (the script loads it again).
+    . (Join-Path (Split-Path $PSScriptRoot -Parent) 'WinDSC.Common.ps1')
 
     # Stand-ins for WebAdministration cmdlets so they can be mocked on machines without IIS.
     function New-Website { param($Name, $Port, $IPAddress, $HostHeader, $PhysicalPath, $ApplicationPool, [switch]$Force, [switch]$Ssl, $SslFlags) }
@@ -63,6 +65,8 @@ Describe 'Ensure-Website.ps1' {
         Mock Set-ItemProperty {}
         Mock Set-WebConfigurationProperty {}
         Mock Write-Host {}
+        # Never the real root web.config of this machine (review B22).
+        Mock Get-WinDSCOtherRootWebConfigPath { $null }
     }
 
     Context 'creating a site (review B8)' {
@@ -404,6 +408,24 @@ Describe 'Ensure-Website.ps1' {
                 $PSPath -eq 'MACHINE/WEBROOT' -and $Filter -eq 'system.web/machineKey' -and $Name -eq 'validation'
             }
             Should -Invoke New-Website -Times 0 -Exactly
+        }
+
+        It 'also writes them to the other bitness''s root web.config, backed up first (review B22)' {
+            $rootWeb = Join-Path $TestDrive 'web32.config'
+            Set-Content -LiteralPath $rootWeb -Value "<?xml version=`"1.0`" encoding=`"utf-8`"?>`r`n<configuration>`r`n  <system.web>`r`n    <compilation debug=`"false`" />`r`n  </system.web>`r`n</configuration>" -Encoding UTF8
+            Remove-Item -LiteralPath "$rootWeb.windsc.bak" -ErrorAction SilentlyContinue
+            Mock Get-WinDSCOtherRootWebConfigPath { $rootWeb }
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            $settings = [pscustomobject]@{ 'system.web/machineKey/validation' = 'HMACSHA256'; 'system.web/machineKey/validationKey' = 'ABCDEF' }
+            & $script -Config @{ IISServerAdvancedSettings = @($settings) }
+
+            [xml]$written = Get-Content -LiteralPath $rootWeb -Raw
+            $written.configuration.'system.web'.machineKey.validation | Should -Be 'HMACSHA256'
+            $written.configuration.'system.web'.machineKey.validationKey | Should -Be 'ABCDEF'
+            $written.configuration.'system.web'.compilation.debug | Should -Be 'false'
+            Get-Content -LiteralPath "$rootWeb.windsc.bak" -Raw | Should -Not -Match 'machineKey'
+            $WinDSCRunResults[0].Changes -join ';' | Should -Match 'validationKey in the 32-bit root web.config to \(hidden\)'
+            $WinDSCRunResults[0].Changes -join ';' | Should -Not -Match 'ABCDEF'
         }
     }
 

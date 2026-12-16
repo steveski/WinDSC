@@ -39,6 +39,17 @@
     the Certificates folder next to this script. The pipeline passes the folder where
     DownloadSecureFile@1 put them.
 
+.PARAMETER AllowReboot
+    Restart the server at the end of the run when a change needs it (a Windows feature
+    that reports RestartNeeded), after -RebootDelaySeconds, so the run and a pipeline's
+    later steps can finish first. Without it, a needed restart is only reported: in the
+    summary, in -ResultPath (RestartNeeded), and in a pipeline as the variable
+    WinDSCRestartNeeded=true. A restart that was already pending before the run is
+    reported but does not trigger a restart.
+
+.PARAMETER RebootDelaySeconds
+    Seconds between the end of the run and the restart, with -AllowReboot. Default 60.
+
 .PARAMETER SkipValidation
     Apply the configuration without validating it first. Only for when the validation
     reports a problem that you know is wrong; please report it.
@@ -85,6 +96,11 @@ param (
     [Parameter(Mandatory = $false)]
     [string]$CertificateFolder,
 
+    [switch]$AllowReboot,
+
+    [ValidateRange(0, 3600)]
+    [int]$RebootDelaySeconds = 60,
+
     [switch]$SkipValidation,
 
     [switch]$Help
@@ -92,13 +108,15 @@ param (
 )
 
 function Show-Usage {
-    Write-Host "Usage: .\Apply-DesiredStateConfiguration.ps1 [-ConfigurationPath <path>] [-ResultPath <file>] [-CertificateFolder <folder>] [-WhatIf] [-SkipValidation] [-Help]"
+    Write-Host "Usage: .\Apply-DesiredStateConfiguration.ps1 [-ConfigurationPath <path>] [-ResultPath <file>] [-CertificateFolder <folder>] [-AllowReboot [-RebootDelaySeconds <s>]] [-WhatIf] [-SkipValidation] [-Help]"
     Write-Host ""
     Write-Host "Parameters:"
     Write-Host "  -ConfigurationPath  Path to the JSON configuration file. Default: .\MachineConfiguration.json"
     Write-Host "  -SvcAccount         Deprecated: use IdentityName and PasswordKey on each app pool."
     Write-Host "  -ResultPath         Also write the results to this JSON file."
     Write-Host "  -CertificateFolder  Folder with the PFX files. Default: Certificates next to this script."
+    Write-Host "  -AllowReboot        Restart the server at the end when a change needs it."
+    Write-Host "  -RebootDelaySeconds Delay before that restart. Default: 60."
     Write-Host "  -WhatIf             Show what would change, without changing anything."
     Write-Host "  -SkipValidation     Do not validate the configuration first (not recommended)."
     Write-Host "  -Help               Show this usage message."
@@ -210,6 +228,12 @@ if ($SkipValidation) {
 }
 if ($WhatIfPreference) {
     Write-Host "WhatIf: nothing will be changed." -ForegroundColor Yellow
+}
+
+# A restart pending from before this run can make feature changes fail (review I7).
+$pendingRestart = @(Get-WinDSCPendingRestart)
+if ($pendingRestart.Count -gt 0) {
+    Write-Warning ("A restart is already pending on this server ({0}). Some changes, such as Windows features, may fail until it restarts." -f ($pendingRestart -join ', '))
 }
 
 # Ensure WebAdministration module is loaded
@@ -329,6 +353,7 @@ if ($results.Count -gt 0) {
         Write-Host ("{0} '{1}': {2}" -f $r.Resource, $r.Name, $r.Status) -ForegroundColor $colour
         foreach ($c in $r.Changes) { Write-Host "    change: $c" }
         foreach ($e in $r.Errors)  { Write-Host "    error:  $e" -ForegroundColor Red }
+        if ($r.RestartNeeded) { Write-Host "    restart needed to finish" -ForegroundColor Yellow }
     }
 
     $verb = if ($WhatIfPreference) { 'would change' } else { 'changed' }
@@ -350,6 +375,8 @@ if ($ResultPath) {
         Changed           = $changedCount
         Unchanged         = $unchangedCount
         Failed            = $failedCount
+        RestartNeeded     = @($results | Where-Object { $_.RestartNeeded }).Count -gt 0
+        PendingRestartBefore = $pendingRestart
         Results           = @($results | ForEach-Object {
             [pscustomobject]@{
                 Resource = $_.Resource
@@ -357,6 +384,7 @@ if ($ResultPath) {
                 Status   = $_.Status
                 Changes  = @($_.Changes)
                 Errors   = @($_.Errors)
+                RestartNeeded = [bool]$_.RestartNeeded
             }
         })
     }
@@ -364,6 +392,9 @@ if ($ResultPath) {
     $report | ConvertTo-Json -Depth 5 | Set-Content -Path $ResultPath -Encoding UTF8 -WhatIf:$false
     Write-Host "Results written to $ResultPath"
 }
+
+# Report a needed restart, and restart with -AllowReboot (after the report is written).
+[void](Invoke-WinDSCRestartPolicy -Results $results -AllowReboot:$AllowReboot -DelaySeconds $RebootDelaySeconds)
 
 if (-not $matchFound) {
     Write-Warning "No configuration found for machine: $currentMachine in $ConfigurationPath"

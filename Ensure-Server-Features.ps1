@@ -17,7 +17,9 @@
         "DisabledFeatures": [ "DHCP" ]
     }
 
-    Supports -WhatIf. A feature change that needs a restart is reported as a warning.
+    Supports -WhatIf. A feature change that needs a restart marks the feature's result
+    with RestartNeeded (review I7): the orchestrator reports it at the end of the run,
+    and restarts the server when run with -AllowReboot.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param (
@@ -55,7 +57,7 @@ foreach ($feature in $enabled) {
                     throw "Install-WindowsFeature did not succeed (exit code $($installResult.ExitCode))."
                 }
                 if ($installResult -and [string]$installResult.RestartNeeded -eq 'Yes') {
-                    Write-Warning "Feature '$feature' needs a restart to finish installing."
+                    Set-WinDSCRestartNeeded -Result $result -Reason "Feature '$feature' needs a restart to finish installing."
                 }
             }
             Add-WinDSCChange -Result $result -Description "Installed feature"
@@ -88,7 +90,7 @@ foreach ($feature in $disabled) {
                     throw "Uninstall-WindowsFeature did not succeed (exit code $($uninstallResult.ExitCode))."
                 }
                 if ($uninstallResult -and [string]$uninstallResult.RestartNeeded -eq 'Yes') {
-                    Write-Warning "Feature '$feature' needs a restart to finish uninstalling."
+                    Set-WinDSCRestartNeeded -Result $result -Reason "Feature '$feature' needs a restart to finish uninstalling."
                 }
             }
             $description = if ($removeFiles) { "Uninstalled feature and removed its files" } else { "Uninstalled feature" }

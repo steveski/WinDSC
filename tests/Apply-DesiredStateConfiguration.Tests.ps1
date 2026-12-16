@@ -187,6 +187,16 @@ Describe 'Apply-DesiredStateConfiguration.ps1' {
         }
     }
 
+    It 'reports RestartNeeded, and does not restart with -AllowReboot when nothing needs it (review I7)' {
+        $run = Invoke-Orchestrator (New-Block @([pscustomobject]@{ Path = $dirA })) -ExtraArguments @('-AllowReboot', '-RebootDelaySeconds', '600')
+
+        $run.ExitCode | Should -Be 0
+        $run.Report.RestartNeeded | Should -BeFalse
+        $run.Report.Results[0].RestartNeeded | Should -BeFalse
+        $run.Report.PSObject.Properties.Name | Should -Contain 'PendingRestartBefore'
+        $run.Output | Should -Not -Match 'restarts in'
+    }
+
     It 'warns and exits 0 when no block targets this machine' {
         $block = [pscustomobject]@{ TargetMachineNames = @('NOT-THIS-MACHINE'); Directories = @([pscustomobject]@{ Path = $dirA }) }
         $run = Invoke-Orchestrator $block

@@ -48,17 +48,17 @@ Severity: **Critical**: broken or unsafe now · **High**: wrong result or signif
 | B19 | `Ensure-Website.ps1:100, 102` | ✅ **Fixed**, except documentation. Machine keys are now written with `-PSPath IIS:\ -Location <site or site/app>`, like `AdvancedSettings`, and their values are never shown. Still open: `MachineKeys` is undocumented and overlaps with `AdvancedSettings`. |
 | B20 | `Ensure-Directory.ps1:131-142` | ✅ **Fixed** (with I1). `AddAccessRule` + `Set-Acl` run on every apply, so `$aclChanged` is always true. `Set-Acl` also re-writes the owner and can fail with *"The security identifier is not allowed to be the owner"*. Compare the existing rules first, and write with `(Get-Item $path).SetAccessControl($acl)` only when something actually changed. |
 | B21 | `Ensure-AppPool.ps1:137-141` | ✅ **Fixed** (the single account with I3). The identity and password are rewritten on **every** run, even when nothing changed. A configuration change to `processModel` can recycle the pool. Only one service account is supported per run. |
-| B22 | `Ensure-Website.ps1:56` | Global settings are written to `MACHINE/WEBROOT`, which is the root `web.config` for the **bitness of the running PowerShell** only (Framework64). Pools with `enable32BitAppOnWin64` read `Framework\v4.0.30319\Config\web.config` and do not get the machine key. |
+| B22 | `Ensure-Website.ps1:56` | ✅ **Fixed.** The settings are also written to the other bitness's root `web.config` (`Get-WinDSCOtherRootWebConfigPath`), as XML: compared first, backed up to `web.config.windsc.bak`, saved once. Paths with `[@...]` conditions, collections and encrypted sections are reported as failures for that file. Global settings are written to `MACHINE/WEBROOT`, which is the root `web.config` for the **bitness of the running PowerShell** only (Framework64). Pools with `enable32BitAppOnWin64` read `Framework\v4.0.30319\Config\web.config` and do not get the machine key. |
 | B23 | `Convert-Tokens.ps1:84` | ✅ **Fixed.** The orchestrator now resolves tokens in memory, after parsing (I3), so values need no escaping. `Convert-Tokens.ps1` JSON-escapes values in `.json` files and writes UTF-8 without a BOM. Values are inserted without JSON escaping, so a `\` or `"` in a secret corrupts the JSON. Values are written back as UTF-8 with a BOM, which is fine for `ConvertFrom-Json` but surprises other tools. |
-| B24 | Pipeline `:45` and `:50` | The artifact is published only on `main`, but Deploy always runs, so a run from any other branch fails at download. `DownloadPipelineArtifact` with `buildType: specific` + empty `definition` is fragile. For the same run, use `buildType: 'current'` (deployment jobs also auto-download). Check `PublishPipelineArtifact@2`: the published task version is `@1`. |
+| B24 | Pipeline `:45` and `:50` | ✅ **Fixed.** The artifact is published on every branch with `PublishPipelineArtifact@1`. The Deploy stage runs for `main`, or for a WhatIf run of any branch, and downloads the artifact of the same run (`buildType: current`, with `download: none` to stop the automatic download). The unused `DevOpsProjectname` and misspelt `buildDefinitionNmaeToDeploy` variables are gone. The artifact is published only on `main`, but Deploy always runs, so a run from any other branch fails at download. `DownloadPipelineArtifact` with `buildType: specific` + empty `definition` is fragile. For the same run, use `buildType: 'current'` (deployment jobs also auto-download). Check `PublishPipelineArtifact@2`: the published task version is `@1`. |
 | B25 | `Export-IISConfiguration.ps1` | ✅ **Fixed.** `-AsJson` writes a configuration array that passes the schema and the configuration checks (the script runs them and warns). Bindings are in the `Protocol`/`Port`/`HostHeader`/`IPAddress`/`SslFlags`/`CertificateThumbprint` form, applications are exported at every depth with their virtual directories, attributes at their default are left out, pool identities become `IdentityName`/`PasswordKey`, and what cannot be exported is named in warnings. Found on the way: `PreloadEnabled` in an application's `AdvancedSettings` was rewritten to `applicationDefaults.preloadEnabled`, which applications do not have; it is now set on the application. The output does not round-trip. Bindings are written as `BindingInformation`, only first-level applications are included, virtual directories are missed, and every default and read-only attribute is dumped. |
 | B26 | Orchestrator ordering | ✅ **Fixed** (with I5): the order is now app pools, certificates, directories, sites, hosts, event logs. A test reads the order from the script. Directories run before app pools, so ACLs for `IIS AppPool\<pool>` fail on a first build. Certificates run after sites, so a certificate binding (if added) could not be satisfied in one pass. |
 
 ### Low
 
-- `Readme.md` and the orchestrator's help text name the old `Apply-IISConfiguration.ps1`. `Ensure-AppPool.ps1` refers to a `AdvancancedSettings` typo that is not handled. The variable name `buildDefinitionNmaeToDeploy` is misspelled.
+- `Readme.md` and the orchestrator's help text name the old `Apply-IISConfiguration.ps1`. `Ensure-AppPool.ps1` refers to a `AdvancancedSettings` typo that is not handled. ~~The variable name `buildDefinitionNmaeToDeploy` is misspelled.~~ Removed with B24.
 - ~~`Ensure-Certs.ps1` has no comment-based help.~~ Added with I1. (The missing `finally` and the commented-out dead code were fixed with B10.)
-- `Ensure-Server-Features.ps1` does not handle `RestartNeeded`. *It now warns when a restart is needed (I1); see I7 for reboot handling.*
+- `Ensure-Server-Features.ps1` does not handle `RestartNeeded`. *Done with I7.*
 - `IIS:\…` paths use `-Path`, not `-LiteralPath`, so site or pool names containing `[` `]` break.
 - `.gitignore` is the Visual Studio template. It does not exclude `*.pfx`, `Certificates/` or `*.resolved.json`.
 - `EventId` and `Level` in the event log configuration are accepted and ignored.
@@ -129,6 +129,8 @@ Original proposal:
 Support `"Purge": true` or `"Exact": true` on a folder's `Permissions`, so explicit rules not listed are removed, along with an option to disable inheritance. Compare before writing so `Set-Acl` runs only when something changed.
 
 ### I7. Reboots and ordering
+✅ **Done.** Results carry `RestartNeeded`; features set it. The orchestrator shows it in the summary and the `-ResultPath` report, sets the pipeline variable `WinDSCRestartNeeded`, and with `-AllowReboot` restarts after `-RebootDelaySeconds` (pipeline parameter `allowReboot`). A restart pending before the run is reported at the start. The order was already features, server settings, app pools, certificates, directories, sites, hosts, event logs (B26); no dependency graph was needed.
+
 Collect `RestartNeeded` from feature changes, report it, and optionally reboot (`-AllowReboot`) or set a pipeline variable. Reorder: Features → Certificates → App pools → Directories → Sites → the rest. Alternatively, build a small dependency graph.
 
 ### I8. Testing and CI
@@ -139,7 +141,7 @@ Collect `RestartNeeded` from feature changes, report it, and optionally reboot (
 - Integration tests on a disposable Windows Server agent: apply the sample configuration twice, and assert *zero changes* on the second run (an idempotency test).
 
 ### I9. Pipeline hardening
-- Fix B2–B6 and B24.
+- ~~Fix B2–B6 and B24.~~ Done.
 - Use `DownloadSecureFile@1` (V6), environment approvals and checks, and `maxParallel` below 100% for production, so a bad configuration does not hit every server at once.
 - Clean up the resolved JSON (V3).
 - Add a `schedules:` trigger to the pipeline for regular drift correction.
@@ -166,4 +168,5 @@ Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add
 6. ~~**I3**~~ — done (with B23, B31, V4).
 7. ~~**I4**~~ — done (with V8).
 8. ~~**I5**~~ — done (with B18, B26, and B25 for the export).
-9. ~~**V5, V6, V7, V10, V11, V12**~~ — done. Only V9 (approvals and branch protection, outside the code) remains of the V items. ~~B25 (export round-trip)~~ — done. Next: B22, B24 and I7 (reboots).
+9. ~~**V5, V6, V7, V10, V11, V12**~~ — done. Only V9 (approvals and branch protection, outside the code) remains of the V items. ~~B25 (export round-trip)~~ — done.
+10. ~~**B22, B24, I7**~~ — done. Next: I6 (declarative ACLs), then I9 (pipeline hardening: approvals, `maxParallel`, schedule) and the integration tests of I8.
