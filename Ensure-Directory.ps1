@@ -52,6 +52,14 @@ function Get-AccountSid {
     }
 }
 
+# A relative path ("Data", "C:Data") would be created under whatever folder the run
+# started in. Validation rejects it; this covers -SkipValidation.
+if ($Config.Path -notmatch '^[A-Za-z]:\\' -and $Config.Path -notmatch '^\\\\') {
+    Add-WinDSCFailure -Result $result -Message "'$($Config.Path)' is not an absolute path, e.g. D:\Sites\Shop or \\server\share\folder."
+    Complete-WinDSCResult -Result $result
+    return
+}
+
 # 1. Ensure Directory Exists or Absent
 if ($ensureDir -eq "Absent") {
     # A drive root, system folder or mistyped path must never be deleted (review V8).

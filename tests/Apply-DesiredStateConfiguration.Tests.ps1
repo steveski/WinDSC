@@ -187,6 +187,37 @@ Describe 'Apply-DesiredStateConfiguration.ps1' {
         }
     }
 
+    Context 'Azure DevOps drift signal (review I9)' {
+
+        BeforeEach { $env:TF_BUILD = 'True' }   # inherited by the child process
+        AfterEach { Remove-Item Env:\TF_BUILD -ErrorAction SilentlyContinue }
+
+        It 'marks a WhatIf run that finds differences as succeeded with issues' {
+            $run = Invoke-Orchestrator (New-Block @([pscustomobject]@{ Path = $dirA })) -WhatIf
+            $run.ExitCode | Should -Be 0
+            $run.Output | Should -Match ([regex]::Escape('##vso[task.logissue type=warning]1 resource(s) on'))
+            $run.Output | Should -Match ([regex]::Escape('##vso[task.complete result=SucceededWithIssues;]'))
+        }
+
+        It 'writes no Azure DevOps commands outside Azure DevOps' {
+            Remove-Item Env:\TF_BUILD
+            $run = Invoke-Orchestrator (New-Block @([pscustomobject]@{ Path = $dirA })) -WhatIf
+            $run.Report.Changed | Should -Be 1
+            $run.Output | Should -Not -Match '##vso'
+        }
+
+        It 'does not when nothing differs, or when changes are applied' {
+            New-Item -ItemType Directory -Path $dirA | Out-Null
+            $run = Invoke-Orchestrator (New-Block @([pscustomobject]@{ Path = $dirA })) -WhatIf
+            $run.Output | Should -Not -Match 'SucceededWithIssues'
+
+            $run = Invoke-Orchestrator (New-Block @([pscustomobject]@{ Path = (Join-Path $dirA 'sub') }))
+            $run.ExitCode | Should -Be 0
+            $run.Report.Changed | Should -Be 1
+            $run.Output | Should -Not -Match 'SucceededWithIssues'
+        }
+    }
+
     It 'reports RestartNeeded, and does not restart with -AllowReboot when nothing needs it (review I7)' {
         $run = Invoke-Orchestrator (New-Block @([pscustomobject]@{ Path = $dirA })) -ExtraArguments @('-AllowReboot', '-RebootDelaySeconds', '600')
 

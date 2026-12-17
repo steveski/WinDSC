@@ -402,6 +402,12 @@ if (-not $matchFound) {
     Write-Host "Configuration finished with $failedCount failed resource(s)." -ForegroundColor Red
     exit 1
 } elseif ($WhatIfPreference) {
+    if ($changedCount -gt 0 -and $env:TF_BUILD) {
+        # In Azure DevOps, a plan run that finds differences (drift, on a scheduled run)
+        # shows as "succeeded with issues" and lists the server, so it is noticed (review I9).
+        Write-Host "##vso[task.logissue type=warning]$changedCount resource(s) on $currentMachine differ from the configuration."
+        Write-Host '##vso[task.complete result=SucceededWithIssues;]'
+    }
     Write-Host "WhatIf run complete." -ForegroundColor Green
 } else {
     Write-Host "Configuration applied successfully." -ForegroundColor Green

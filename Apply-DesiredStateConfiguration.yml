@@ -1,5 +1,18 @@
 trigger: none
 
+# Nightly drift check on main (review I9). A scheduled run uses the parameters' defaults
+# and is a WhatIf run: it changes nothing, and a server that differs from the
+# configuration marks the run "succeeded with issues". Set the pipeline variable
+# WinDSCScheduledApply to true to correct the drift instead. Schedules set in the
+# pipeline's UI replace this one. Remove the block to turn the schedule off.
+schedules:
+- cron: '0 2 * * *'          # 02:00 UTC every day
+  displayName: 'Nightly drift check'
+  branches:
+    include:
+    - main
+  always: true               # run even when nothing was committed
+
 parameters:
 - name: environment
   type: string
@@ -13,6 +26,21 @@ parameters:
 - name: publishPath
   type: string
   default: '$(Build.ArtifactStagingDirectory)/Publish'
+
+# The configuration to deploy, relative to the repository root, e.g.
+# Config/Production.json for one file per environment. It is deployed to the servers
+# as MachineConfiguration.json.
+- name: configurationFile
+  displayName: 'Configuration file'
+  type: string
+  default: 'MachineConfiguration.json'
+
+# How many servers are changed at the same time: a number, or a percentage such as
+# '25%'. 1 keeps the others serving while one changes or restarts.
+- name: maxParallel
+  displayName: 'Servers changed at the same time'
+  type: string
+  default: '1'
 
 # Plan run: report what would change on each server without changing anything.
 - name: whatIf
@@ -95,7 +123,7 @@ stages:
         targetType: 'filePath'
         filePath: '$(Build.SourcesDirectory)/Test-MachineConfiguration.ps1'
         arguments: >
-          -ConfigurationPath "$(Build.SourcesDirectory)/MachineConfiguration.json"
+          -ConfigurationPath "$(Build.SourcesDirectory)/${{ parameters.configurationFile }}"
           -CertificateFile '${{ join(''',''', parameters.certificateFiles) }}'
         workingDirectory: '$(Build.SourcesDirectory)'
 
@@ -110,7 +138,8 @@ stages:
           Copy-Item -Path '$(Build.SourcesDirectory)/WinDSC.*.ps1' -Destination '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/Test-MachineConfiguration.ps1' -Destination '${{ parameters.publishPath }}' -Force
           Copy-Item -Path '$(Build.SourcesDirectory)/MachineConfiguration.schema.json' -Destination '${{ parameters.publishPath }}' -Force
-          Copy-Item -Path '$(Build.SourcesDirectory)/MachineConfiguration.json' -Destination '${{ parameters.publishPath }}' -Recurse -Force
+          # Deployed under one name, whichever configuration file was chosen.
+          Copy-Item -Path '$(Build.SourcesDirectory)/${{ parameters.configurationFile }}' -Destination '${{ parameters.publishPath }}/MachineConfiguration.json' -Force
   
     # Published on every branch: the Deploy stage of the same run downloads it. Which
     # branches may change servers is decided by the Deploy stage's condition (review B24).
@@ -141,7 +170,7 @@ stages:
       resourceType: VirtualMachine
     strategy:
       rolling:
-        maxParallel: 100%
+        maxParallel: ${{ parameters.maxParallel }}
         deploy:
           steps:
           # The artifact of this run (review B24). download: none turns off the deployment
@@ -165,6 +194,20 @@ stages:
               inputs:
                 secureFile: '${{ file }}'
 
+          # WhatIf when asked for, and on scheduled runs unless WinDSCScheduledApply is true.
+          - task: PowerShell@2
+            displayName: 'Choose WhatIf or apply'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $scheduled = $env:BUILD_REASON -eq 'Schedule' -or [bool]$env:BUILD_CRONSCHEDULE_DISPLAYNAME
+                $whatIf = '${{ parameters.whatIf }}' -eq 'True' -or ($scheduled -and $env:WINDSCSCHEDULEDAPPLY -ne 'true')
+                # No PowerShell subexpressions here: Azure DevOps could take one for a variable macro.
+                $value = if ($whatIf) { '$true' } else { '$false' }
+                if ($scheduled -and $whatIf) { Write-Host 'Scheduled run: drift check (WhatIf).' }
+                if ($scheduled -and -not $whatIf) { Write-Host 'Scheduled run: correcting drift.' }
+                Write-Host ('##vso[task.setvariable variable=WinDSCWhatIf]' + $value)
+
           - task: PowerShell@2
             displayName: 'Apply Desired State Configuration'
             inputs:
@@ -178,7 +221,7 @@ stages:
                 -ConfigurationPath "$(workingDirectory)/MachineConfiguration.json"
                 -CertificateFolder "$(Agent.TempDirectory)"
                 -AllowReboot:$${{ parameters.allowReboot }}
-                -WhatIf:$${{ parameters.whatIf }}
+                -WhatIf:$(WinDSCWhatIf)
             # The script resolves #{Name}# tokens in memory, from environment variables,
             # and never writes them to disk. Non-secret pipeline variables are available
             # as environment variables without mapping. Secret variables are NOT: every

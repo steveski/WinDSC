@@ -758,13 +758,14 @@ Remove-Item Env:\TheApp_Dev
 | Stage / step | Action |
 |---|---|
 | **DeployArtifacts → Generate: tests** | Downloads Pester 5 and PSScriptAnalyzer into the agent's temp folder, runs `tests\Invoke-Tests.ps1`, and publishes the results to the run's *Tests* tab. Any failure stops the build, so nothing is deployed. |
-| **DeployArtifacts → Generate: validate** | Runs `Test-MachineConfiguration.ps1` on `MachineConfiguration.json`, with `-CertificateFile` set to the `certificateFiles` parameter. An error, including a certificate whose file is not in `certificateFiles`, stops the build, so an invalid configuration never reaches a server. |
-| **DeployArtifacts → Generate: package** | Copies the scripts, the schema and `MachineConfiguration.json` into a folder and publishes them as the pipeline artifact `Server DSC Scripts`. It publishes on every branch. |
-| **Deploy** (deployment job, `rolling`, `maxParallel: 100%`) | Runs on **every VM** in environment `<environment>-<serverGroup>`. Only for runs of `main`, or for **whatIf** runs of any branch (they change nothing): |
+| **DeployArtifacts → Generate: validate** | Runs `Test-MachineConfiguration.ps1` on the `configurationFile` (default `MachineConfiguration.json`), with `-CertificateFile` set to the `certificateFiles` parameter. An error, including a certificate whose file is not in `certificateFiles`, stops the build, so an invalid configuration never reaches a server. |
+| **DeployArtifacts → Generate: package** | Copies the scripts, the schema and the `configurationFile`, renamed `MachineConfiguration.json`, into a folder and publishes them as the pipeline artifact `Server DSC Scripts`. It publishes on every branch. |
+| **Deploy** (deployment job, `rolling`) | Runs on **every VM** in environment `<environment>-<serverGroup>`, `maxParallel` servers at a time (default one). Only for runs of `main`, or for **whatIf** runs of any branch (they change nothing): |
 | 1. Download artifact | The artifact of the same run (`buildType: current`), into `$(Pipeline.Workspace)/$(Build.DefinitionName)`. |
 | 2. Download secure files | One `DownloadSecureFile@1` task per file in the `certificateFiles` parameter. The task enforces the secure file's pipeline authorisation, saves the file in `$(Agent.TempDirectory)` and deletes it when the job ends. |
-| 3. Apply | Runs the orchestrator with `-CertificateFolder $(Agent.TempDirectory)`, and `-AllowReboot` when the `allowReboot` parameter is ticked. It resolves the tokens in memory. Token values, app pool passwords and certificate passwords come from pipeline variables, passed through the step's `env:` block, never on the command line. The step fails if a token has no value, the configuration is not valid, or any resource fails (exit code 1). The log ends with the summary. |
-| 4. Clean up | Always deletes the downloaded `MachineConfiguration.json` (which holds no secrets), and a `Certificates\` folder if there is one. |
+| 3. Choose WhatIf | WhatIf when the `whatIf` parameter is ticked, and on scheduled runs unless the variable `WinDSCScheduledApply` is `true` (see [9.6](#96-scheduled-drift-check)). |
+| 4. Apply | Runs the orchestrator with `-CertificateFolder $(Agent.TempDirectory)`, and `-AllowReboot` when the `allowReboot` parameter is ticked. It resolves the tokens in memory. Token values, app pool passwords and certificate passwords come from pipeline variables, passed through the step's `env:` block, never on the command line. The step fails if a token has no value, the configuration is not valid, or any resource fails (exit code 1). A WhatIf run that finds differences ends *succeeded with issues*, with a warning naming the server. The log ends with the summary. |
+| 5. Clean up | Always deletes the downloaded `MachineConfiguration.json` (which holds no secrets), and a `Certificates\` folder if there is one. |
 
 ### 9.2 Parameters
 
@@ -773,6 +774,8 @@ Remove-Item Env:\TheApp_Dev
 | `environment` | `Dev` | Selects the variable group and the ADO Environment. |
 | `serverGroup` | `internal` | Selects the variable group and the ADO Environment. |
 | `publishPath` | `$(Build.ArtifactStagingDirectory)/Publish` | Staging folder for the artifact. |
+| `configurationFile` | `MachineConfiguration.json` | The configuration to validate and deploy, relative to the repository root. Keep one file per environment, e.g. `Config/Dev.json` and `Config/Production.json`, and choose it when queuing. Servers receive it as `MachineConfiguration.json`. |
+| `maxParallel` | `1` | How many servers are changed at the same time: a number, or a percentage such as `25%`. With `1`, the other servers keep serving while one changes or restarts. Raise it for large environments. |
 | `whatIf` | `false` | Plan run: every server reports what would change, and nothing is changed. Read the summary in each server's *Apply* log. Can be queued from any branch. |
 | `allowReboot` | `false` | Restart a server 60 seconds after its apply step when a change needs it. Off: the need is reported in the log, and the job sets the variable `WinDSCRestartNeeded=true`. See [4.5](#45-restarts). |
 | `certificateFiles` | `[TheApp_Dev.pfx]` | The secure files to download: every `SecureFile` of a certificate to install. All of them are downloaded to every server of the run, and deleted after the job. Set the default to your own list, or pass it when queuing. |
@@ -792,7 +795,7 @@ Remove-Item Env:\TheApp_Dev
    - `AbsentCertificate`: `AbsentCertThumbprint_<Name>` for each certificate to remove.
    - Authorise both groups for the pipeline.
 4. **Secure files** (*Pipelines → Library → Secure files*): upload each PFX with the exact name used in `SecureFile`, and list it in the `certificateFiles` parameter. On the first run, Azure DevOps asks you to **authorise** the pipeline to use each file (or authorise it in the secure file's *Pipeline permissions*). Only authorised pipelines can download it.
-5. **Branches:** the Deploy stage changes servers only for runs of `main`. Protect `main` with branch policies, and add approvals to the production environments.
+5. **Branches and approvals:** the Deploy stage changes servers only for runs of `main`. Protect `main` with branch policies. On each production environment, add an **approval** and an **exclusive lock** check (*Environments → … → Approvals and checks*), so changes are approved and two runs never deploy to the same servers at once. Approvals also apply to the scheduled run in [9.6](#96-scheduled-drift-check), so a nightly check would wait for one; to avoid that, run the check against environments without approvals, or remove the schedule.
 
 ### 9.4 Secret variables and environment mapping
 
@@ -809,6 +812,17 @@ All secrets go in the `env:` block of the *Apply Desired State Configuration* st
 Queue the pipeline manually (`trigger: none`), choose `environment` and `serverGroup`, and approve any checks defined on the environment. Each VM in the environment runs the deployment and applies the configuration block whose `TargetMachineNames` matches its own name.
 
 For a configuration change, consider queuing a run with **whatIf** ticked first, reviewing each server's summary, then queuing the real run.
+
+Servers are changed `maxParallel` at a time. A failing server fails the run. Azure DevOps does not say whether the remaining batches still deploy after a failure, so check this in a test environment before relying on it.
+
+### 9.6 Scheduled drift check
+
+The pipeline runs every night at 02:00 UTC on `main` (`schedules:` at the top of the file), with the parameters' default values: the default `environment`, `serverGroup` and `configurationFile`.
+
+- By default the scheduled run is a **WhatIf** run: it changes nothing. A server that differs from the configuration, because someone changed it by hand for example, makes the run end *succeeded with issues*, with a warning naming the server. Each server's *Apply* log lists the differences.
+- To **correct** drift instead, set the pipeline variable `WinDSCScheduledApply` to `true` (*Edit → Variables*). The scheduled run then applies the configuration, and restarts servers only if `allowReboot` defaults to `true`.
+- To check several environments, add a pipeline per environment that uses this file with other defaults, or change the defaults.
+- To change the time, edit the `cron` line. To turn the schedule off, delete the `schedules:` block. Schedules set in the pipeline's settings UI replace the ones in the file.
 
 ---
 
@@ -990,6 +1004,7 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 **Functional**
 
 - NTFS rules for accounts not in the configuration are removed only with `RemoveUnlistedPermissions`, and a listed account keeps rights beyond those listed. Bindings are removed only with `RemoveUnlistedBindings`.
+- The scheduled drift check covers one environment, the defaults. Whether a rolling deployment stops after a failed server is not documented by Azure DevOps.
 - Restarts are handled for Windows features only. The pipeline's restart happens after a fixed delay. It does not wait for the server to come back, so later steps or stages that need the server must wait for it themselves.
 - `-WhatIf` cannot show the individual settings of a resource that does not exist yet.
 

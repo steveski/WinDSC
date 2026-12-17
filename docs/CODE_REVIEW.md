@@ -145,6 +145,8 @@ Collect `RestartNeeded` from feature changes, report it, and optionally reboot (
 - Integration tests on a disposable Windows Server agent: apply the sample configuration twice, and assert *zero changes* on the second run (an idempotency test).
 
 ### I9. Pipeline hardening
+✅ **Done.** `maxParallel` is a parameter, default one server at a time. A nightly `schedules:` run on `main` is a WhatIf drift check (or corrects drift with the variable `WinDSCScheduledApply=true`); a WhatIf run that finds differences ends *succeeded with issues*. `configurationFile` chooses the configuration, so each environment can have its own file. Approvals and exclusive locks are environment settings, documented in the user guide (9.3). Also: `Ensure-Directory.ps1` refuses relative paths even with `-SkipValidation`.
+
 - ~~Fix B2–B6 and B24.~~ Done.
 - Use `DownloadSecureFile@1` (V6), environment approvals and checks, and `maxParallel` below 100% for production, so a bad configuration does not hit every server at once.
 - Clean up the resolved JSON (V3).
@@ -174,4 +176,5 @@ Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add
 8. ~~**I5**~~ — done (with B18, B26, and B25 for the export).
 9. ~~**V5, V6, V7, V10, V11, V12**~~ — done. Only V9 (approvals and branch protection, outside the code) remains of the V items. ~~B25 (export round-trip)~~ — done.
 10. ~~**B22, B24, I7**~~ — done.
-11. ~~**I6**~~ — done (with B32, B33). Next: I9 (pipeline hardening: approvals, `maxParallel`, schedule), then the integration tests of I8.
+11. ~~**I6**~~ — done (with B32, B33).
+12. ~~**I9**~~ — done. Next: the low findings and I12 (repository hygiene), then I11 (logging), I10 (machine targeting) and the integration tests of I8.

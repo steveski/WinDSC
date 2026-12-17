@@ -84,6 +84,21 @@ Describe 'Ensure-Directory.ps1' {
         ($WinDSCRunResults[0].Errors -join "`n") | Should -Match 'drive root'
     }
 
+    It 'refuses a relative path, so nothing is created under the current folder' {
+        $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+        Push-Location $TestDrive
+        try {
+            Invoke-EnsureDirectory @{ Path = 'relative-folder' }
+            Invoke-EnsureDirectory @{ Path = 'C:relative-folder' }
+        } finally {
+            Pop-Location
+        }
+        Test-Path -LiteralPath (Join-Path $TestDrive 'relative-folder') | Should -BeFalse
+        $WinDSCRunResults[0].Status | Should -Be 'Failed'
+        $WinDSCRunResults[1].Status | Should -Be 'Failed'
+        ($WinDSCRunResults[0].Errors -join "`n") | Should -Match 'is not an absolute path'
+    }
+
     It 'removes an explicit NTFS permission with Ensure = Absent' {
         Invoke-EnsureDirectory @{ Path = $dir; Permissions = @([pscustomobject]@{ AccountName = $currentUser; Access = 'Modify' }) }
         Invoke-EnsureDirectory @{ Path = $dir; Permissions = @([pscustomobject]@{ AccountName = $currentUser; Ensure = 'Absent' }) }
