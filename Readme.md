@@ -4,15 +4,20 @@ A modular, highly generic, JSON-driven PowerShell Configuration-as-Code suite fo
 
 This repository allows you to define complex Server Features, Directories, Networking (Hosts), Event Logs, Application Pools, Websites, and Nested Web Applications entirely through a single JSON configuration file. It implements idempotency, automatically preventing configuration drift and safely executing across clustered Node environments based on targeting logic.
 
+**Documentation:** the [user guide](docs/USER_GUIDE.md) covers installation, the full configuration reference, secrets, the Azure DevOps pipeline and troubleshooting. The [code review](docs/CODE_REVIEW.md) lists the bugs found and fixed, and the open ideas. Changes are listed in the [changelog](CHANGELOG.md).
+
 ## Overview
 
-The engine relies on a main orchestrator script `Apply-IISConfiguration.ps1` that ingests `MachineConfiguration.json` and evaluates if the current server's hostname matches the target array. If it matches, it delegates provisioning actions down to specialized execution scripts:
+The engine relies on a main orchestrator script `Apply-DesiredStateConfiguration.ps1` that ingests `MachineConfiguration.json` and evaluates if the current server's hostname matches the target array. If it matches, it delegates provisioning actions down to specialized execution scripts:
 - `Ensure-Server-Features.ps1`: Syncs Windows Features/Roles.
 - `Ensure-Directory.ps1`: Ensures physical directories exist, apply NTFS ACLs, and configures concurrent SMB Shares.
 - `Ensure-AppPool.ps1`: Provisions IIS application pools with support for dynamic schema routing.
 - `Ensure-Website.ps1`: Provisions Websites, bindings, trace logging, nested WebApps, and applies advanced IIS configurations including Authentication routing.
 - `Ensure-Hosts.ps1`: Syncs custom DNS mappings in the Windows `hosts` file.
 - `Ensure-EventLog.ps1`: Creates custom Application Windows Event Sources.
+- `Ensure-Certs.ps1`: Installs certificates from PFX files and removes certificates by thumbprint.
+
+Supporting files: `MachineConfiguration.schema.json` and `Test-MachineConfiguration.ps1` check a configuration before it is applied; `Export-IISConfiguration.ps1` writes an existing site as a configuration; `Convert-Tokens.ps1` resolves `#{Name}#` tokens in other files; `tests\` holds the Pester tests.
 
 ## Features
 
@@ -28,12 +33,15 @@ The engine relies on a main orchestrator script `Apply-IISConfiguration.ps1` tha
 Execute the generic orchestrator locally:
 ```powershell
 # Open an Elevated (Administrator) PowerShell prompt
-.\Apply-IISConfiguration.ps1
+.\Apply-DesiredStateConfiguration.ps1
+
+# See what would change, without changing anything
+.\Apply-DesiredStateConfiguration.ps1 -WhatIf
 ```
 
 Or pass a specific JSON environment file:
 ```powershell
-.\Apply-IISConfiguration.ps1 -ConfigurationPath ".\Config\ProductionExtranet.json"
+.\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath ".\Config\ProductionExtranet.json"
 ```
 
 ---
@@ -86,7 +94,8 @@ Creates custom Windows Event Log Sources primarily used by application backends.
 - Key: Custom Source Name (e.g., `"MyCustomAppSource"`)
 - Value (Object):
   - `"LogName"` (String) - Defaults to `"Application"` if omitted. The Event Log category.
-  - *Note: `EventId` and `Level` are reserved for test-payload logging but primarily reserved.*
+  - `"Ensure"` (String) - `"Absent"` removes the source.
+  - *`EventId` and `Level` are ignored: they belong to log entries, not sources. Validation warns about them.*
 
 ### `Directories` (Array of Objects)
 Manages standard FileSystem folders, attributes, explicit NTFS Security ACLs, and SMB File Sharing configurations.
@@ -111,8 +120,7 @@ Manages standard FileSystem folders, attributes, explicit NTFS Security ACLs, an
   - Multiple shares can be hosted over the same directory.
   - `"Name"` (String) - The exposed network share name.
   - `"Description"` (String)
-  - `"Type"` (String) - Usually `"Folder"`.
-  - `"AdministrativeShare"` (Bool)
+  - *`Type` and `AdministrativeShare` are ignored; validation warns about them.*
   - `"Permissions"` (Array of Objects) - **SMB Share Level Security:**
     - `"AccountName"` (String) - Identity definition.
     - `"Access"` (String) - SMB AccessRight Enum. Valid Options:

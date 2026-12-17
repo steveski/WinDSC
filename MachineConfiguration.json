@@ -73,16 +73,9 @@
         ],
         "WebApps": [
             {
-                "Name": "Site1",
+                "Name": "WebApp1",
                 "ContentPath": "c:\\inetpub\\content\\site1\\webapp1",
                 "AppPool": "Pool2",
-                "Bindings": [
-                    {
-                        "Protocol": "http",
-                        "Port": 80,
-                        "HostHeader": "site1.local"
-                    }
-                ],
                 "AdvancedSettings": [
                     {
                         "PhysicalPathCredential": {
@@ -156,9 +149,7 @@
             "Shares": [
                 {
                     "Name": "BusinessObjects-Share",
-                    "Type": "Folder",
                     "Description": "Share-BusinessObjects",
-                    "AdministrativeShare": false,
                     "Permissions": [
                         {
                             "AccountName": "Domain\\OldUser",
@@ -213,9 +204,7 @@
     ],
     "EventLogs": {
         "MyCustomAppSource": {
-            "LogName": "SteveTestLog",
-            "EventId": 3000,
-            "Level": "Information"
+            "LogName": "SteveTestLog"
         }
     }
 

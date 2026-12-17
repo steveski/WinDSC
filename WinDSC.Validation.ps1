@@ -225,6 +225,13 @@ function Test-WinDSCSchemaNode {
                     if ($null -ne $propertySchema) {
                         $known = $true
                         Test-WinDSCSchemaNode -Value $member.Value -Schema $propertySchema.Value -RootSchema $RootSchema -Path $memberPath -Issues $Issues
+                        # "deprecated": accepted for older configurations, but has no effect.
+                        $deprecated = Get-WinDSCSchemaKeyword $propertySchema.Value 'deprecated'
+                        if ($deprecated.Present -and $deprecated.Value -eq $true) {
+                            $reason = Get-WinDSCSchemaKeyword $propertySchema.Value 'description'
+                            $message = if ($reason.Present) { [string]$reason.Value } else { 'is ignored' }
+                            $Issues.Add((New-WinDSCIssue -Severity Warning -Path $memberPath -Message $message))
+                        }
                     }
                 }
                 if ($patternProperties.Present) {
@@ -250,6 +257,16 @@ function Test-WinDSCSchemaNode {
 }
 
 # --- Rules a schema cannot express --------------------------------------------------
+
+# IIS names end up in IIS:\ drive paths, where [ and ] are wildcard characters: a site
+# named "Shop [EU]" is not found, so it would be created again on every run.
+function Add-WinDSCIISNameIssue {
+    [CmdletBinding()]
+    param ([AllowNull()] [object]$Name, [string]$Path, $Issues)
+    if ((Test-WinDSCHasValue $Name) -and $Name -match '[\[\]]') {
+        $Issues.Add((New-WinDSCIssue -Severity Error -Path $Path -Message "'$Name' contains [ or ], which WinDSC cannot handle in IIS names; rename it"))
+    }
+}
 
 function Test-WinDSCHasValue {
     [CmdletBinding()]
@@ -354,6 +371,7 @@ function Test-WinDSCVirtualDirectoryRule {
         if (Test-WinDSCHasValue $directory.Name) {
             $keys += [pscustomobject]@{ Key = $directory.Name.Trim('/').ToLowerInvariant(); Display = $directory.Name; Path = "$directoryPath.Name" }
         }
+        Add-WinDSCIISNameIssue -Name $directory.Name -Path "$directoryPath.Name" -Issues $Issues
         $folder = $directory.PhysicalPath
         if (-not (Test-WinDSCIsAbsent $directory) -and (Test-WinDSCHasValue $folder) -and $folder -notmatch '^[A-Za-z]:\\' -and $folder -notmatch '^\\\\[^\\]+\\[^\\]+') {
             $Issues.Add((New-WinDSCIssue -Severity Error -Path "$directoryPath.PhysicalPath" -Message "'$folder' must be an absolute path, e.g. D:\Sites\Shop\images"))
@@ -467,6 +485,7 @@ function Test-WinDSCBlockRule {
         if (Test-WinDSCHasValue $pool.Name) {
             $poolKeys += [pscustomobject]@{ Key = $pool.Name.ToLowerInvariant(); Display = $pool.Name; Path = "$poolPath.Name" }
         }
+        Add-WinDSCIISNameIssue -Name $pool.Name -Path "$poolPath.Name" -Issues $Issues
         if (Test-WinDSCIsAbsent $pool) { continue }
 
         if ((Get-WinDSCJsonType $pool.AdvancedSettings) -eq 'object') {
@@ -493,6 +512,7 @@ function Test-WinDSCBlockRule {
         if (Test-WinDSCHasValue $site.SiteName) {
             $siteKeys += [pscustomobject]@{ Key = $site.SiteName.ToLowerInvariant(); Display = $site.SiteName; Path = "$sitePath.SiteName" }
         }
+        Add-WinDSCIISNameIssue -Name $site.SiteName -Path "$sitePath.SiteName" -Issues $Issues
 
         $bindingKeys = @()
         $j = 0
@@ -521,6 +541,7 @@ function Test-WinDSCBlockRule {
                 if (Test-WinDSCHasValue $app.Name) {
                     $appKeys += [pscustomobject]@{ Key = $app.Name.Trim('/').ToLowerInvariant(); Display = $app.Name; Path = "$sitePath.WebApps[$j].Name" }
                 }
+                Add-WinDSCIISNameIssue -Name $app.Name -Path "$sitePath.WebApps[$j].Name" -Issues $Issues
                 Test-WinDSCVirtualDirectoryRule -Directories $app.VirtualDirectories -Path "$sitePath.WebApps[$j].VirtualDirectories" -Issues $Issues
             }
             $j++

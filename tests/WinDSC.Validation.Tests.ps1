@@ -101,7 +101,7 @@ Describe 'Test-WinDSCConfiguration' {
         It 'only uses keywords the interpreter supports' {
             $supported = @('$schema', '$id', '$ref', 'title', 'description', 'definitions', 'type', 'properties',
                 'required', 'additionalProperties', 'patternProperties', 'items', 'enum', 'minItems', 'minimum',
-                'maximum', 'minLength', 'pattern', 'anyOf', 'if', 'then', 'else')
+                'maximum', 'minLength', 'pattern', 'anyOf', 'if', 'then', 'else', 'deprecated')
             $unsupported = New-Object System.Collections.Generic.List[string]
             function Find-Keyword {
                 param ($Node, [bool]$IsSchema)
@@ -293,6 +293,32 @@ Describe 'Test-WinDSCConfiguration' {
         It 'rejects InheritPermissions that is not true or false' {
             Get-ErrorText (Get-BlockIssue '"Directories": [ { "Path": "D:\\A", "InheritPermissions": "no" } ]') |
                 Should -Match 'Directories\[0\].InheritPermissions'
+        }
+
+        It 'warns about properties that are accepted but ignored' {
+            $issues = Get-BlockIssue ('"EventLogs": { "Src": { "LogName": "Application", "EventId": 3000, "Level": "Information" } },' +
+                ' "Directories": [ { "Path": "D:\\Data", "Shares": [ { "Name": "Data", "Type": "Folder", "AdministrativeShare": false } ] } ],' +
+                ' "IISWebSites": [ { "SiteName": "Shop", "ContentPath": "D:\\Shop", "WebApps": [ { "Name": "api", "ContentPath": "D:\\Api", "Bindings": [] } ] } ]')
+            Get-ErrorText $issues | Should -BeNullOrEmpty
+            $warnings = Get-WarningText $issues
+            $warnings | Should -Match 'EventLogs.Src.EventId: is ignored: event IDs belong to log entries'
+            $warnings | Should -Match 'EventLogs.Src.Level: is ignored'
+            $warnings | Should -Match 'Shares\[0\].Type: is ignored'
+            $warnings | Should -Match 'Shares\[0\].AdministrativeShare: is ignored'
+            $warnings | Should -Match "WebApps\[0\].Bindings: is ignored: applications use their site's bindings"
+            $warnings | Should -Not -Match 'LogName|ContentPath'
+        }
+
+        It 'rejects [ and ] in IIS names' {
+            $errors = Get-ErrorText (Get-BlockIssue ('"IISAppPools": [ { "Name": "Pool [1]" } ],' +
+                ' "IISWebSites": [ { "SiteName": "Shop [EU]", "ContentPath": "D:\\Shop",' +
+                ' "WebApps": [ { "Name": "api[v2]", "ContentPath": "D:\\Api" }, { "Name": "ok", "ContentPath": "D:\\Ok" } ],' +
+                ' "VirtualDirectories": [ { "Name": "img]", "PhysicalPath": "D:\\Img" } ] } ]'))
+            $errors | Should -Match "IISAppPools\[0\].Name: 'Pool \[1\]' contains \[ or \]"
+            $errors | Should -Match 'IISWebSites\[0\].SiteName: .*contains'
+            $errors | Should -Match 'WebApps\[0\].Name: .*contains'
+            $errors | Should -Match 'VirtualDirectories\[0\].Name: .*contains'
+            $errors | Should -Not -Match 'WebApps\[1\]'
         }
 
         It 'checks host names in Hosts' {

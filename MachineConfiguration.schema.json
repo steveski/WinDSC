@@ -179,8 +179,8 @@
           "description": "true removes share access for accounts not in Permissions (such as Everyone: Read on shares created by older versions). Default false.",
           "type": "boolean"
         },
-        "Type": { "description": "Not used.", "type": "string" },
-        "AdministrativeShare": { "description": "Not used.", "type": "boolean" }
+        "Type": { "description": "is ignored: every share is a folder share; remove it", "type": "string", "deprecated": true },
+        "AdministrativeShare": { "description": "is ignored; remove it", "type": "boolean", "deprecated": true }
       }
     },
 
@@ -381,8 +381,9 @@
           "items": { "$ref": "#/definitions/virtualDirectory" }
         },
         "Bindings": {
-          "description": "Not used: applications use their site's bindings.",
-          "type": "array"
+          "description": "is ignored: applications use their site's bindings; remove it",
+          "type": "array",
+          "deprecated": true
         }
       },
       "if": { "$ref": "#/definitions/isAbsent" },
@@ -410,8 +411,8 @@
       "properties": {
         "LogName": { "description": "Default: Application.", "type": "string", "minLength": 1 },
         "Ensure": { "$ref": "#/definitions/ensure" },
-        "EventId": { "description": "Not used.", "type": "integer" },
-        "Level": { "description": "Not used.", "type": "string" }
+        "EventId": { "description": "is ignored: event IDs belong to log entries, not to sources; remove it", "type": "integer", "deprecated": true },
+        "Level": { "description": "is ignored: levels belong to log entries, not to sources; remove it", "type": "string", "deprecated": true }
       }
     },
 

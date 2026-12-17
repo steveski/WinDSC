@@ -91,7 +91,7 @@ Despite the name, WinDSC does **not** use the PowerShell Desired State Configura
 | `tests\` | Automated tests (Pester 5) and the runner `tests\Invoke-Tests.ps1`. See [12.4](#124-running-the-automated-tests). |
 | `PSScriptAnalyzerSettings.psd1` | Static-analysis rules the scripts must pass. |
 
-> **Note:** `Readme.md` and the script's own help text refer to `Apply-IISConfiguration.ps1`. That is the script's former name. The current entry point is `Apply-DesiredStateConfiguration.ps1`.
+> **Note:** older copies of `Readme.md` name the orchestrator `Apply-IISConfiguration.ps1`, its former name. The entry point is `Apply-DesiredStateConfiguration.ps1`.
 
 ---
 
@@ -218,6 +218,8 @@ Each issue gives its place in the file: `[0]` is the first block, `.IISWebSites[
 |---|---|
 | Structure, against `MachineConfiguration.schema.json`: property types, required properties (including those required only for `Present`, such as a site's `ContentPath`, or only for `Absent`, such as a certificate's `Thumbprint`), allowed values, port numbers | Error |
 | A property the schema does not know: it is ignored, and usually misspelt (`ContentPth`, `AppPol`) | Warning |
+| A property that is accepted but ignored: `EventId` and `Level` on event sources, `Type` and `AdministrativeShare` on shares, `Bindings` on applications | Warning |
+| `[` or `]` in an app pool, site, application or virtual directory name: the `IIS:` drive treats them as wildcards | Error |
 | NTFS `Access`, `Inheritance` and `Propagation` values; hosts and binding IP addresses; host names in `Hosts`; folder and virtual directory paths that are not absolute | Error |
 | `RemoveUnlistedAccess` on a share with no account granted access; `RemoveUnlistedPermissions` on a folder with no account granted a permission | Error |
 | `RemoveUnlistedPermissions` with `InheritPermissions: false` when neither Administrators nor SYSTEM is listed: they would lose access | Warning |
@@ -428,7 +430,7 @@ To make a folder's permissions exactly what is listed, turn off inheritance and 
 | `Permissions` | array | `AccountName`, `Access` (`Full` / `FullControl`, `Change`, `Read`, `Custom`) and `Ensure`. |
 | `RemoveUnlistedAccess` | bool | `true` removes share access for any account that is not in `Permissions`. Default `false`: such access is left in place, and listed with `-Verbose`. |
 
-`Type` and `AdministrativeShare` appear in the sample file but are not used by the script.
+`Type` and `AdministrativeShare` are ignored. Older sample files had them; validation warns about them.
 
 A **new share** gets exactly the access in `Permissions`. Without any permissions, only `BUILTIN\Administrators` gets Full access. Windows' default of **Everyone: Read** is not given. An **existing share** keeps access that is not configured, for example `Everyone: Read` on shares created by older versions of WinDSC, unless `RemoveUnlistedAccess` is `true`:
 
@@ -574,7 +576,7 @@ Common recipes:
 | `MachineKeys` | array | Same as for sites. |
 | `VirtualDirectories` | array | Virtual directories of the application (see below). |
 
-`Bindings` on a web app are ignored, because applications inherit their site's bindings.
+`Bindings` on a web app are ignored, because applications inherit their site's bindings. Validation warns about them.
 
 **`VirtualDirectories[]`** (on a site or a web app)
 
@@ -606,7 +608,7 @@ The keys are event **source** names. The values are objects:
 |---|---|---|
 | `LogName` | string | Target log. Defaults to `Application`. A new log is created if needed. |
 | `Ensure` | string | `Absent` deletes the source. |
-| `EventId`, `Level` | — | Accepted but not used. |
+| `EventId`, `Level` | — | Ignored: they belong to log entries, not sources. Validation warns about them. |
 
 ```json
 "EventLogs": {
@@ -691,7 +693,7 @@ The orchestrator does not need this script, and the pipeline no longer runs it. 
 
 - Every `#{Name}#` in the file (or in every file under a folder, recursively) is replaced. The value is looked up first in `-Values`, then in an environment variable called `Name`.
 - By default, tokens without a value are left in place with a warning (`Missing Value for Token`). With **`-FailOnMissing`**, the script exits with code 1 and writes **no** files if any token is missing.
-- The file is **overwritten in place**, as UTF-8 without a byte order mark, so the resolved file holds the secrets. Run it against a copy, and delete the copy afterwards.
+- The file is **overwritten in place**, as UTF-8 without a byte order mark, so the resolved file holds the secrets. Run it against a copy, and delete the copy afterwards. Name the copy `*.resolved.json`: `.gitignore` keeps such files out of the repository.
 - In `.json` files, values are escaped for a JSON string, so a `\` or `"` in a value keeps the file valid. Use `-NoJsonEscape` only when a token stands for a JSON fragment.
 
 ---
@@ -1005,6 +1007,7 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 
 - NTFS rules for accounts not in the configuration are removed only with `RemoveUnlistedPermissions`, and a listed account keeps rights beyond those listed. Bindings are removed only with `RemoveUnlistedBindings`.
 - The scheduled drift check covers one environment, the defaults. Whether a rolling deployment stops after a failed server is not documented by Azure DevOps.
+- Names of app pools, sites, applications and virtual directories cannot contain `[` or `]`; validation refuses them.
 - Restarts are handled for Windows features only. The pipeline's restart happens after a fixed delay. It does not wait for the server to come back, so later steps or stages that need the server must wait for it themselves.
 - `-WhatIf` cannot show the individual settings of a resource that does not exist yet.
 

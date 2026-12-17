@@ -58,14 +58,14 @@ Severity: **Critical**: broken or unsafe now · **High**: wrong result or signif
 
 ### Low
 
-- `Readme.md` and the orchestrator's help text name the old `Apply-IISConfiguration.ps1`. `Ensure-AppPool.ps1` refers to a `AdvancancedSettings` typo that is not handled. ~~The variable name `buildDefinitionNmaeToDeploy` is misspelled.~~ Removed with B24.
+- ~~`Readme.md` and the orchestrator's help text name the old `Apply-IISConfiguration.ps1`.~~ Corrected (the help text with B2, the Readme with I12). ~~`Ensure-AppPool.ps1` refers to a `AdvancancedSettings` typo that is not handled.~~ Gone with I1. ~~The variable name `buildDefinitionNmaeToDeploy` is misspelled.~~ Removed with B24.
 - ~~`Ensure-Certs.ps1` has no comment-based help.~~ Added with I1. (The missing `finally` and the commented-out dead code were fixed with B10.)
 - `Ensure-Server-Features.ps1` does not handle `RestartNeeded`. *Done with I7.*
-- `IIS:\…` paths use `-Path`, not `-LiteralPath`, so site or pool names containing `[` `]` break.
-- `.gitignore` is the Visual Studio template. It does not exclude `*.pfx`, `Certificates/` or `*.resolved.json`.
-- `EventId` and `Level` in the event log configuration are accepted and ignored.
-- `Type` and `AdministrativeShare` on shares are ignored.
-- The sample web app reuses the site's name (`Site1`) and has `Bindings` that are ignored.
+- `IIS:\…` paths use `-Path`, not `-LiteralPath`, so site or pool names containing `[` `]` break. *Validation now refuses such names in pools, sites, applications and virtual directories; changing the IIS calls could not be tested without an elevated session.*
+- ~~`.gitignore` is the Visual Studio template. It does not exclude `*.pfx`, `Certificates/` or `*.resolved.json`.~~ Replaced with I12.
+- ~~`EventId` and `Level` in the event log configuration are accepted and ignored.~~
+- ~~`Type` and `AdministrativeShare` on shares are ignored.~~ Both are still accepted, but marked `deprecated` in the schema, so validation warns about them (and about `Bindings` on applications).
+- ~~The sample web app reuses the site's name (`Site1`) and has `Bindings` that are ignored.~~ Renamed `WebApp1`; the bindings and the ignored properties are gone from the sample.
 
 ---
 
@@ -160,6 +160,8 @@ Allow matching by wildcard or regex (`WEB*`), by ADO environment tag, or by a `R
 Use `Start-Transcript` to a fixed folder (`C:\ProgramData\WinDSC\Logs`), write a summary event to the Windows Event Log (the event log support already exists), and optionally write a JSON run report as a pipeline artifact. *The JSON report exists now (`-ResultPath`, I1); publishing it as an artifact, the transcript and the event-log entry are still to do.*
 
 ### I12. Documentation and repository hygiene
+✅ **Mostly done.** The Readme names the right script, lists every script and links to the user guide, the review and the new `CHANGELOG.md`. `.gitignore` is a short WinDSC one: certificates and keys, `*.resolved.json`, test results, editor files. Left to the owner: a LICENSE (the choice of license is theirs) and version tags.
+
 Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add a `CHANGELOG`, version tags and a LICENSE. Replace the Visual Studio `.gitignore` with a PowerShell-specific one that excludes certificates and resolved configuration files.
 
 ---
@@ -177,4 +179,5 @@ Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add
 9. ~~**V5, V6, V7, V10, V11, V12**~~ — done. Only V9 (approvals and branch protection, outside the code) remains of the V items. ~~B25 (export round-trip)~~ — done.
 10. ~~**B22, B24, I7**~~ — done.
 11. ~~**I6**~~ — done (with B32, B33).
-12. ~~**I9**~~ — done. Next: the low findings and I12 (repository hygiene), then I11 (logging), I10 (machine targeting) and the integration tests of I8.
+12. ~~**I9**~~ — done.
+13. ~~**Low findings, I12**~~ — done, except a LICENSE and version tags. Next: I11 (logging), then I10 (machine targeting) and the integration tests of I8.
