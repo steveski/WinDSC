@@ -13,8 +13,17 @@
         "Path": "e:\\BusinessObjects",
         "Attributes": { "ReadOnly": false, "Hidden": false, "System": false },
         "Permissions": [ { "AccountName": "Domain\\User", "Access": "FullControl" } ],
+        "InheritPermissions": false,
+        "RemoveUnlistedPermissions": true,
         "Share": { ... }
     }
+
+    Permissions are added to what the folder already has, unless:
+    - InheritPermissions false turns off inheritance from the parent folder. The inherited
+      rules are kept as explicit rules. true turns inheritance back on. Leave it out to keep
+      the folder as it is.
+    - RemoveUnlistedPermissions true removes explicit rules for accounts not in Permissions.
+      Rules for listed accounts are kept as they are, even with more rights than listed.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param (
@@ -29,10 +38,14 @@ Write-Verbose "Ensuring Directory: $($Config.Path)"
 $result = New-WinDSCResult -Resource 'Directory' -Name $Config.Path
 $ensureDir = if ($Config.Ensure) { $Config.Ensure } else { "Present" }
 
-# Returns the SID for an account name, or $null if it cannot be resolved.
+# Returns the SID for an account name, or for a SID written as text ("S-1-5-21-..."), such
+# as an account that was deleted. Returns $null if it cannot be resolved.
 function Get-AccountSid {
     param ([string]$AccountName)
     try {
+        if ($AccountName -match '^S-1-[0-9-]+$') {
+            return New-Object System.Security.Principal.SecurityIdentifier($AccountName)
+        }
         return (New-Object System.Security.Principal.NTAccount($AccountName)).Translate([System.Security.Principal.SecurityIdentifier])
     } catch {
         return $null
@@ -73,7 +86,8 @@ if (-not (Test-Path -Path $Config.Path)) {
 if (-not (Test-Path -Path $Config.Path)) {
     # Only under -WhatIf: the folder was not created, so its attributes, permissions and
     # shares cannot be compared. They would all be applied to the new folder.
-    if ($Config.Attributes -or $Config.Permissions -or $Config.Share -or $Config.Shares) {
+    if ($Config.Attributes -or $Config.Permissions -or $Config.Share -or $Config.Shares -or
+        $null -ne $Config.InheritPermissions -or $Config.RemoveUnlistedPermissions -eq $true) {
         Add-WinDSCChange -Result $result -Description "Apply the configured attributes, permissions and shares to the new folder"
     }
     Complete-WinDSCResult -Result $result
@@ -113,12 +127,59 @@ if ($Config.Attributes) {
     }
 }
 
+# Name for a rule's account in messages: "DOMAIN\user", or the SID if it no longer resolves.
+function Get-RuleAccountName {
+    param ($Rule)
+    try {
+        return $Rule.IdentityReference.Translate([System.Security.Principal.NTAccount]).Value
+    } catch {
+        return $Rule.IdentityReference.Value
+    }
+}
+
 # 3. Apply Permissions (ACLs)
-if ($Config.Permissions) {
+# InheritPermissions: $null leaves inheritance as it is; false turns it off; true turns it on.
+# RemoveUnlistedPermissions: removes explicit rules for accounts not in Permissions (review I6).
+$inheritWanted = $Config.InheritPermissions
+$removeUnlisted = $Config.RemoveUnlistedPermissions -eq $true
+if ($Config.Permissions -or $null -ne $inheritWanted -or $removeUnlisted) {
     $acl = Get-Acl -Path $Config.Path
     $aclChanges = @()
+    # True under -WhatIf when inheritance would be turned off: the inherited rules would then
+    # be explicit, so RemoveUnlistedPermissions must list them too.
+    $inheritedBecomeExplicit = $false
 
-    foreach ($perm in $Config.Permissions) {
+    # 3a. Inheritance. Turning it off keeps the inherited rules as explicit ones, so nobody loses
+    # access by surprise; RemoveUnlistedPermissions then removes those not listed. Windows makes
+    # that copy only when the change is written, so it is written first, on its own.
+    if ($null -ne $inheritWanted) {
+        $protect = -not [bool]$inheritWanted
+        if ($acl.AreAccessRulesProtected -ne $protect) {
+            if ($protect) {
+                $description = 'Permissions: turn off inheritance (inherited rules kept as explicit rules)'
+                if ($PSCmdlet.ShouldProcess($Config.Path, $description)) {
+                    try {
+                        $acl.SetAccessRuleProtection($true, $true)
+                        (Get-Item -Path $Config.Path -Force).SetAccessControl($acl)
+                        Add-WinDSCChange -Result $result -Description $description
+                    } catch {
+                        Add-WinDSCFailure -Result $result -Message "Failed to turn off inheritance on $($Config.Path): $_"
+                    }
+                    $acl = Get-Acl -Path $Config.Path
+                } else {
+                    Add-WinDSCChange -Result $result -Description $description
+                    $inheritedBecomeExplicit = $true
+                }
+            } else {
+                # Explicit rules stay; the parent folder's rules apply again once written.
+                $acl.SetAccessRuleProtection($false, $false)
+                $aclChanges += 'turn on inheritance'
+            }
+        }
+    }
+
+    # 3b. Listed permissions.
+    foreach ($perm in @($Config.Permissions | Where-Object { $_ })) {
         $acc = $perm.AccountName
         $ensurePerm = if ($perm.Ensure) { $perm.Ensure } else { "Present" }
 
@@ -126,9 +187,10 @@ if ($Config.Permissions) {
             # Match "DOMAIN\user" exactly, or a bare name ("Administrators") against
             # "BUILTIN\Administrators". Plain string comparison: account names must not
             # be treated as regex (e.g. "Domain\OldUser" contains the invalid escape "\O").
-            # Inherited rules cannot be removed here, so only explicit rules count.
+            # Inherited rules cannot be removed here, so only explicit rules count (and, under
+            # -WhatIf, inherited ones that turning off inheritance would make explicit).
             $rules = $acl.Access | Where-Object {
-                -not $_.IsInherited -and (
+                (-not $_.IsInherited -or $inheritedBecomeExplicit) -and (
                     $_.IdentityReference.Value -eq $acc -or
                     $_.IdentityReference.Value.EndsWith("\$acc", [System.StringComparison]::OrdinalIgnoreCase)
                 )
@@ -156,9 +218,16 @@ if ($Config.Permissions) {
             $inheritance = if ($perm.Inheritance) { $perm.Inheritance } else { "ContainerInherit, ObjectInherit" }
             $propagation = if ($perm.Propagation) { $perm.Propagation } else { "None" }
 
+            # An account that cannot be found made AddAccessRule throw and stopped the script.
+            $sid = Get-AccountSid -AccountName $acc
+            if (-not $sid) {
+                Add-WinDSCFailure -Result $result -Message "Cannot grant $($perm.Access) on $($Config.Path): account '$acc' was not found."
+                continue
+            }
+
             try {
                 $accessRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                    $acc,
+                    $sid,
                     $perm.Access,
                     $inheritance,
                     $propagation,
@@ -172,19 +241,16 @@ if ($Config.Permissions) {
 
             # Only add the rule if no explicit rule already grants at least these rights
             # with the same inheritance. Comparing SIDs makes "Users" match "BUILTIN\Users".
-            $sid = Get-AccountSid -AccountName $acc
             $alreadyGranted = $false
-            if ($sid) {
-                $existingRules = $acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])
-                foreach ($existingRule in $existingRules) {
-                    if ($existingRule.IdentityReference -eq $sid -and
-                        $existingRule.AccessControlType -eq $accessRule.AccessControlType -and
-                        $existingRule.InheritanceFlags -eq $accessRule.InheritanceFlags -and
-                        $existingRule.PropagationFlags -eq $accessRule.PropagationFlags -and
-                        ($existingRule.FileSystemRights -band $accessRule.FileSystemRights) -eq $accessRule.FileSystemRights) {
-                        $alreadyGranted = $true
-                        break
-                    }
+            $existingRules = $acl.GetAccessRules($true, $inheritedBecomeExplicit, [System.Security.Principal.SecurityIdentifier])
+            foreach ($existingRule in $existingRules) {
+                if ($existingRule.IdentityReference -eq $sid -and
+                    $existingRule.AccessControlType -eq $accessRule.AccessControlType -and
+                    $existingRule.InheritanceFlags -eq $accessRule.InheritanceFlags -and
+                    $existingRule.PropagationFlags -eq $accessRule.PropagationFlags -and
+                    ($existingRule.FileSystemRights -band $accessRule.FileSystemRights) -eq $accessRule.FileSystemRights) {
+                    $alreadyGranted = $true
+                    break
                 }
             }
 
@@ -193,6 +259,32 @@ if ($Config.Permissions) {
             } else {
                 $acl.AddAccessRule($accessRule)
                 $aclChanges += "grant $($perm.Access) to $acc"
+            }
+        }
+    }
+
+    # 3c. Explicit rules for accounts that are not in Permissions. Inherited rules belong to the
+    # parent folder and are left; turn inheritance off to remove them too.
+    if ($removeUnlisted) {
+        $mentioned = @($Config.Permissions | Where-Object { $_ -and $_.AccountName })
+        $granted = @($mentioned | Where-Object { $_.Ensure -ne 'Absent' })
+        $listedSids = @()
+        $unresolved = @()
+        foreach ($perm in $mentioned) {
+            $sid = Get-AccountSid -AccountName $perm.AccountName
+            if ($sid) { $listedSids += $sid.Value } elseif ($perm.Ensure -ne 'Absent') { $unresolved += $perm.AccountName }
+        }
+
+        if ($granted.Count -eq 0) {
+            Add-WinDSCFailure -Result $result -Message "$($Config.Path): RemoveUnlistedPermissions is set but no account is granted a permission, so no rules were removed."
+        } elseif ($unresolved.Count -gt 0) {
+            # Without the account's SID its rules cannot be told apart from unlisted ones.
+            Add-WinDSCFailure -Result $result -Message "$($Config.Path): account(s) $($unresolved -join ', ') not found, so RemoveUnlistedPermissions removed no rules."
+        } else {
+            foreach ($rule in @($acl.GetAccessRules($true, $inheritedBecomeExplicit, [System.Security.Principal.SecurityIdentifier]))) {
+                if ($listedSids -contains $rule.IdentityReference.Value) { continue }
+                if (-not $rule.IsInherited) { $acl.RemoveAccessRuleSpecific($rule) }
+                $aclChanges += "remove $($rule.AccessControlType) $($rule.FileSystemRights) for $(Get-RuleAccountName $rule), which is not in the configuration"
             }
         }
     }

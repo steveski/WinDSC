@@ -219,7 +219,8 @@ Each issue gives its place in the file: `[0]` is the first block, `.IISWebSites[
 | Structure, against `MachineConfiguration.schema.json`: property types, required properties (including those required only for `Present`, such as a site's `ContentPath`, or only for `Absent`, such as a certificate's `Thumbprint`), allowed values, port numbers | Error |
 | A property the schema does not know: it is ignored, and usually misspelt (`ContentPth`, `AppPol`) | Warning |
 | NTFS `Access`, `Inheritance` and `Propagation` values; hosts and binding IP addresses; host names in `Hosts`; folder and virtual directory paths that are not absolute | Error |
-| `RemoveUnlistedAccess` on a share with no account granted access | Error |
+| `RemoveUnlistedAccess` on a share with no account granted access; `RemoveUnlistedPermissions` on a folder with no account granted a permission | Error |
+| `RemoveUnlistedPermissions` with `InheritPermissions: false` when neither Administrators nor SYSTEM is listed: they would lose access | Warning |
 | With `Test-MachineConfiguration.ps1 -CertificateFile`: a certificate to install whose `SecureFile` is not in the list | Error |
 | `https` binding settings (`SslFlags`, `Certificate…`) on another protocol; both `CertificateThumbprint` and `CertificateSubject`; a thumbprint that is not 40 hexadecimal digits; SNI without `HostHeader`; `RemoveUnlistedBindings` with no bindings; a virtual directory at an application's path | Error |
 | An `https` binding without `CertificateThumbprint` or `CertificateSubject` (its certificate must be bound some other way) | Warning |
@@ -378,6 +379,8 @@ Keys without `/` are skipped and reported as `Failed`.
 | `Ensure` | string | `Absent` deletes the folder **recursively**. |
 | `Attributes` | object | `ReadOnly`, `Hidden`, `System` (bool). Omitted keys are not changed. |
 | `Permissions` | array | NTFS access rules (see below). |
+| `InheritPermissions` | bool | `false` turns off inheritance from the parent folder; the inherited rules are kept as explicit rules, so nobody loses access. `true` turns it back on; explicit rules stay. Leave it out to keep the folder as it is. |
+| `RemoveUnlistedPermissions` | bool | `true` removes explicit rules, *Allow* and *Deny*, for accounts not in `Permissions`. Default `false`. |
 | `Shares` | array | SMB shares on this folder. A single object under `Share` is also accepted. |
 
 **`Permissions[]` (NTFS)**
@@ -392,6 +395,28 @@ Keys without `/` are skipped and reported as `Failed`.
 | `Ensure` | string | `Present` | `Absent` removes the account's **explicit** rules. Inherited rules are not touched. |
 
 Permissions are **additive**. A `Present` rule adds rights; it never takes away rights the account already has. To reduce an account's access, add an `Absent` entry for the account followed by a `Present` entry with the new rights.
+
+To make a folder's permissions exactly what is listed, turn off inheritance and remove unlisted rules:
+
+```json
+{
+    "Path": "D:\\Data\\Payroll",
+    "InheritPermissions": false,
+    "RemoveUnlistedPermissions": true,
+    "Permissions": [
+        { "AccountName": "SYSTEM", "Access": "FullControl" },
+        { "AccountName": "Administrators", "Access": "FullControl" },
+        { "AccountName": "DOMAIN\\PayrollApp", "Access": "Modify" }
+    ]
+}
+```
+
+- Inheritance is turned off first, keeping the inherited rules as explicit ones. The unlisted ones are then removed. Rules the parent folder passes down stay while inheritance is on.
+- Rules are matched by account (SID), so `Administrators` matches `BUILTIN\Administrators`. A listed account keeps all its rules, even with more rights than listed.
+- Accounts that were deleted appear as SIDs; they are removed unless listed. An account can be given as a SID, such as `S-1-5-32-545`.
+- Nothing is removed, and the folder is reported as `Failed`, if no account is granted a permission or a listed account cannot be found.
+- Validation warns if neither Administrators nor SYSTEM is listed while inheritance is turned off: they would lose access. The folder's owner can still change its permissions.
+- `-WhatIf` lists every rule that would be removed, including inherited ones.
 
 **`Shares[]` (SMB)**
 
@@ -935,7 +960,7 @@ The repository includes automated tests for the **scripts**, not for your config
 | `WinDSC.Common.Tests.ps1` | Secret lookup (environment, SecretManagement), in-memory token resolution, hiding of password and key values. |
 | `Convert-Tokens.Tests.ps1` | Token replacement, `-Values` priority, `-FailOnMissing`, JSON escaping, UTF-8 without BOM. |
 | `Ensure-Hosts.Tests.ps1` | Add, update, remove, idempotency and `-WhatIf`, run against a copy of a hosts file. |
-| `Ensure-Directory.Tests.ps1` | Folder create and remove (a drive root is refused), attributes, NTFS grant and revoke, results and `-WhatIf`. Shares, with the SMB cmdlets mocked: explicit access on creation, `RemoveUnlistedAccess`. |
+| `Ensure-Directory.Tests.ps1` | Folder create and remove (a drive root is refused), attributes, NTFS grant and revoke, inheritance on and off, `RemoveUnlistedPermissions`, unknown accounts, results and `-WhatIf`. Shares, with the SMB cmdlets mocked: explicit access on creation, `RemoveUnlistedAccess`. |
 | `Ensure-Server-Features.Tests.ps1` | Install and uninstall with the ServerManager cmdlets mocked; feature files kept unless `RemoveFeatureFiles` is set. |
 | `Ensure-Certs.Tests.ps1` | Input validation, private-key file lookup, and a `-WhatIf` run on a throwaway PFX (nothing is imported). |
 | `Ensure-AppPool.Tests.ps1`, `Ensure-Website.Tests.ps1` | App pool and site logic, results and `-WhatIf`, with IIS cmdlets mocked: bindings by IP address, `SslFlags`, certificates by thumbprint or subject, `RemoveUnlistedBindings`, virtual directories. |
@@ -964,7 +989,7 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 
 **Functional**
 
-- NTFS rights not in the configuration are never removed. Bindings are removed only with `RemoveUnlistedBindings`.
+- NTFS rules for accounts not in the configuration are removed only with `RemoveUnlistedPermissions`, and a listed account keeps rights beyond those listed. Bindings are removed only with `RemoveUnlistedBindings`.
 - Restarts are handled for Windows features only. The pipeline's restart happens after a fixed delay. It does not wait for the server to come back, so later steps or stages that need the server must wait for it themselves.
 - `-WhatIf` cannot show the individual settings of a resource that does not exist yet.
 
@@ -978,6 +1003,7 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 - **Secrets in logs:** passwords and the values of properties whose name ends in `password` or `key` (for example machine keys) are shown as `(hidden)`. Other token values, such as account names, are shown.
 - **Private keys** are not exportable unless a certificate sets `"Exportable": true`.
 - **Shares** are created with the configured access only, never `Everyone: Read`. Existing shares keep extra access unless `RemoveUnlistedAccess` is set.
+- **Folder permissions** are additive by default. For sensitive folders, set `InheritPermissions: false` and `RemoveUnlistedPermissions: true` so the configuration is the whole list of who has access.
 - **Destructive operations:** `Absent` directories are deleted recursively. Drive roots, system folders and the WinDSC folder are refused, but any other folder is deleted, with everything in it. Feature files are deleted only with `RemoveFeatureFiles`. Protect these through code review.
 - **Hosts file:** host names and IP addresses are checked before they are written, and the file is backed up to `hosts.windsc.bak` before each run that changes it.
 - **Validation is not a security boundary:** it catches mistakes, not malice. Anyone who can change the configuration can still make any change the scripts support.

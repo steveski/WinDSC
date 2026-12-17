@@ -266,8 +266,8 @@ function Resolve-WinDSCToken {
 
 # Says why a folder must never be deleted, or returns $null if it may be. Refused: drive
 # and network share roots, Windows and everything in it, Program Files, ProgramData,
-# the Users folder, the current user's profile, the WinDSC scripts folder, and any
-# folder that contains one of them (review V8).
+# the Users folder, the current user's profile, the WinDSC scripts folder, any folder
+# that contains one of them (review V8), and paths that are not absolute.
 function Test-WinDSCProtectedPath {
     [CmdletBinding()]
     [OutputType([string])]
@@ -275,6 +275,11 @@ function Test-WinDSCProtectedPath {
         [Parameter(Mandatory = $true)]
         [string]$Path
     )
+
+    # "C:" or "Sites\Old" would be resolved against the current folder, whatever that is.
+    if ($Path -notmatch '^[A-Za-z]:\\' -and $Path -notmatch '^\\\\') {
+        return "'$Path' is not an absolute path"
+    }
 
     try {
         $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')

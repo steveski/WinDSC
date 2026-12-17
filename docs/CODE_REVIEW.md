@@ -37,6 +37,8 @@ Severity: **Critical**: broken or unsafe now · **High**: wrong result or signif
 | B29 | `Ensure-Certs.ps1` (PFX load) | ✅ **Fixed.** **(verified)** Every run loaded the PFX with `PersistKeySet` just to read its thumbprint, which wrote a new private key file each time. For a certificate that was already installed, nothing used that key and it was never deleted, so every run left one more orphaned key file in `MachineKeys`/`Crypto\Keys`. Found while adding `-WhatIf`. | First load without `PersistKeySet` (the key is deleted on `Reset()`), and load with `PersistKeySet` only to install. |
 | B30 | `Ensure-AppPool.ps1:151` | ✅ **Fixed.** With no `IdentityName` and no `-SvcAccount`, `$null -eq $null` was true, so every pool was given an **empty** `SpecificUser` identity. Found while adding `-WhatIf`. | Require `-SvcAccount` to be set. |
 | B31 | `Apply-DesiredStateConfiguration.ps1` (JSON read), `Convert-Tokens.ps1` | ✅ **Fixed.** `Get-Content -Raw` without `-Encoding` reads a file that has no byte order mark in the ANSI code page under Windows PowerShell 5.1, so non-ASCII text in a UTF-8 configuration (a name such as `Zoë`, a non-English path) was mangled before it was applied. Found with I3. | Read with `-Encoding UTF8` / `[IO.File]::ReadAllText`. |
+| B32 | `WinDSC.Common.ps1` (`Test-WinDSCProtectedPath`) | ✅ **Fixed.** A drive-relative or relative path (`C:`, `C:Sites`, `Sites\Old`) was resolved against the current folder before it was checked, so `Ensure: Absent` with `"Path": "C:"` deleted the folder the run started from, unless that folder happened to be protected. Validation rejects such paths, but not with `-SkipValidation`. The unit test passed only when run from the repository folder. Found with I6. | Refuse paths that are not absolute. |
+| B33 | `Ensure-Directory.ps1` (grant) | ✅ **Fixed.** A `Present` permission for an account that does not exist threw from `AddAccessRule`, which stopped the folder's remaining permissions and its shares. Found with I6. | Report the account as a failure and carry on. |
 
 ### Medium
 
@@ -126,6 +128,8 @@ Original proposal:
 - Make the export round-trip: write bindings as `Protocol/Port/HostHeader` and write only attributes that differ from the schema defaults.
 
 ### I6. Declarative ACLs
+✅ **Done.** Folders take `InheritPermissions` (`false` turns inheritance off, keeping the inherited rules as explicit ones, written on its own first; `true` turns it back on) and `RemoveUnlistedPermissions` (removes explicit rules, matched by SID, for accounts not in `Permissions`). Nothing is removed if no account is granted a permission or a listed account cannot be resolved; validation reports the first as an error and warns when inheritance is off and neither Administrators nor SYSTEM is listed. Rules were already compared before writing (B20). A listed account's extra rights are kept. This also found B32 and B33.
+
 Support `"Purge": true` or `"Exact": true` on a folder's `Permissions`, so explicit rules not listed are removed, along with an option to disable inheritance. Compare before writing so `Set-Acl` runs only when something changed.
 
 ### I7. Reboots and ordering
@@ -169,4 +173,5 @@ Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add
 7. ~~**I4**~~ — done (with V8).
 8. ~~**I5**~~ — done (with B18, B26, and B25 for the export).
 9. ~~**V5, V6, V7, V10, V11, V12**~~ — done. Only V9 (approvals and branch protection, outside the code) remains of the V items. ~~B25 (export round-trip)~~ — done.
-10. ~~**B22, B24, I7**~~ — done. Next: I6 (declarative ACLs), then I9 (pipeline hardening: approvals, `maxParallel`, schedule) and the integration tests of I8.
+10. ~~**B22, B24, I7**~~ — done.
+11. ~~**I6**~~ — done (with B32, B33). Next: I9 (pipeline hardening: approvals, `maxParallel`, schedule), then the integration tests of I8.

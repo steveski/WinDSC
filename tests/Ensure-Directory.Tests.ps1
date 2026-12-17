@@ -135,6 +135,155 @@ Describe 'Ensure-Directory.ps1' {
             Should -Not -BeNullOrEmpty
     }
 
+    It 'reports a permission for an account that does not exist as Failed and carries on' {
+        $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+        { Invoke-EnsureDirectory @{ Path = $dir; Permissions = @(
+            [pscustomobject]@{ AccountName = 'NoSuchDomain\NoSuchUser'; Access = 'Read' }
+            [pscustomobject]@{ AccountName = $currentUser; Access = 'Modify' }
+        ) } } | Should -Not -Throw
+
+        $WinDSCRunResults[0].Status | Should -Be 'Failed'
+        ($WinDSCRunResults[0].Errors -join "`n") | Should -Match "account 'NoSuchDomain\\NoSuchUser' was not found"
+        (Get-Acl -LiteralPath $dir).Access |
+            Where-Object { $_.IdentityReference.Value -eq $currentUser -and -not $_.IsInherited } |
+            Should -Not -BeNullOrEmpty
+    }
+
+    It 'accepts an account written as a SID' {
+        Invoke-EnsureDirectory @{ Path = $dir; Permissions = @([pscustomobject]@{ AccountName = 'S-1-5-32-545'; Access = 'Read' }) }
+        (Get-Acl -LiteralPath $dir).GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) |
+            Where-Object { $_.IdentityReference.Value -eq 'S-1-5-32-545' } |
+            Should -Not -BeNullOrEmpty
+    }
+
+    Context 'inheritance and unlisted permissions (review I6)' {
+
+        BeforeAll {
+            function Get-ExplicitRule {
+                param ([string]$Path)
+                @((Get-Acl -LiteralPath $Path).GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
+            }
+            $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $usersSid = 'S-1-5-32-545'
+            $fullControl = [pscustomobject]@{ AccountName = $currentUser; Access = 'FullControl' }
+        }
+
+        BeforeEach {
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+        }
+
+        AfterEach {
+            # Turn inheritance back on, so TestDrive can always be removed.
+            if (Test-Path -LiteralPath $dir) {
+                $acl = Get-Acl -LiteralPath $dir
+                $acl.SetAccessRuleProtection($false, $false)
+                (Get-Item -LiteralPath $dir -Force).SetAccessControl($acl)
+            }
+        }
+
+        It 'turns off inheritance and keeps the inherited rules as explicit rules' {
+            $inherited = @((Get-Acl -LiteralPath $dir).Access | Where-Object IsInherited).Count
+            $inherited | Should -BeGreaterThan 0
+
+            Invoke-EnsureDirectory @{ Path = $dir; InheritPermissions = $false }
+
+            $acl = Get-Acl -LiteralPath $dir
+            $acl.AreAccessRulesProtected | Should -BeTrue
+            @($acl.Access | Where-Object IsInherited).Count | Should -Be 0
+            @($acl.Access | Where-Object { -not $_.IsInherited }).Count | Should -Be $inherited
+            $WinDSCRunResults[0].Status | Should -Be 'Changed'
+        }
+
+        It 'turns inheritance back on, keeping the explicit rules' {
+            Invoke-EnsureDirectory @{ Path = $dir; InheritPermissions = $false }
+            $explicit = (Get-ExplicitRule $dir).Count
+
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            Invoke-EnsureDirectory @{ Path = $dir; InheritPermissions = $true }
+
+            $acl = Get-Acl -LiteralPath $dir
+            $acl.AreAccessRulesProtected | Should -BeFalse
+            @($acl.Access | Where-Object IsInherited).Count | Should -BeGreaterThan 0
+            (Get-ExplicitRule $dir).Count | Should -Be $explicit
+            ($WinDSCRunResults[0].Changes -join "`n") | Should -Match 'turn on inheritance'
+        }
+
+        It 'leaves inheritance alone when InheritPermissions is not set' {
+            Invoke-EnsureDirectory @{ Path = $dir; InheritPermissions = $false }
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            Invoke-EnsureDirectory @{ Path = $dir; Permissions = @($fullControl) }
+            (Get-Acl -LiteralPath $dir).AreAccessRulesProtected | Should -BeTrue
+        }
+
+        It 'removes explicit rules for unlisted accounts and keeps inherited ones' {
+            Invoke-EnsureDirectory @{ Path = $dir; Permissions = @(
+                $fullControl
+                [pscustomobject]@{ AccountName = 'Users'; Access = 'Read' }) }
+            $inheritedBefore = @((Get-Acl -LiteralPath $dir).Access | Where-Object IsInherited).Count
+
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            Invoke-EnsureDirectory @{ Path = $dir; RemoveUnlistedPermissions = $true; Permissions = @($fullControl) }
+
+            $explicit = Get-ExplicitRule $dir
+            @($explicit | Where-Object { $_.IdentityReference.Value -eq $usersSid }).Count | Should -Be 0
+            @($explicit | Where-Object { $_.IdentityReference.Value -eq $currentSid }).Count | Should -BeGreaterThan 0
+            @((Get-Acl -LiteralPath $dir).Access | Where-Object IsInherited).Count | Should -Be $inheritedBefore
+            ($WinDSCRunResults[0].Changes -join "`n") | Should -Match 'remove Allow .* for BUILTIN\\Users, which is not in the configuration'
+        }
+
+        It 'with inheritance off, leaves only the listed accounts, and changes nothing on the next run' {
+            $config = @{ Path = $dir; InheritPermissions = $false; RemoveUnlistedPermissions = $true; Permissions = @($fullControl) }
+            Invoke-EnsureDirectory $config
+
+            $acl = Get-Acl -LiteralPath $dir
+            $acl.AreAccessRulesProtected | Should -BeTrue
+            @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) |
+                Where-Object { $_.IdentityReference.Value -ne $currentSid }).Count | Should -Be 0
+            $WinDSCRunResults[0].Status | Should -Be 'Changed'
+
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            Invoke-EnsureDirectory $config
+            $WinDSCRunResults[0].Status | Should -Be 'Unchanged'
+        }
+
+        It 'removes nothing when no account is granted a permission' {
+            Invoke-EnsureDirectory @{ Path = $dir; Permissions = @([pscustomobject]@{ AccountName = 'Users'; Access = 'Read' }) }
+            $sddl = (Get-Acl -LiteralPath $dir).Sddl
+
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            Invoke-EnsureDirectory @{ Path = $dir; RemoveUnlistedPermissions = $true; Permissions = @(
+                [pscustomobject]@{ AccountName = 'Everyone'; Ensure = 'Absent' }) }
+
+            (Get-Acl -LiteralPath $dir).Sddl | Should -Be $sddl
+            $WinDSCRunResults[0].Status | Should -Be 'Failed'
+        }
+
+        It 'removes nothing when a listed account does not exist' {
+            Invoke-EnsureDirectory @{ Path = $dir; Permissions = @([pscustomobject]@{ AccountName = 'Users'; Access = 'Read' }) }
+
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            Invoke-EnsureDirectory @{ Path = $dir; RemoveUnlistedPermissions = $true; Permissions = @(
+                $fullControl
+                [pscustomobject]@{ AccountName = 'NoSuchDomain\NoSuchUser'; Access = 'Read' }) }
+
+            @(Get-ExplicitRule $dir | Where-Object { $_.IdentityReference.Value -eq $usersSid }).Count | Should -BeGreaterThan 0
+            $WinDSCRunResults[0].Status | Should -Be 'Failed'
+            ($WinDSCRunResults[0].Errors -join "`n") | Should -Match 'RemoveUnlistedPermissions removed no rules'
+        }
+
+        It 'changes nothing under -WhatIf, but lists the inherited rules it would remove' {
+            $sddl = (Get-Acl -LiteralPath $dir).Sddl
+            & $script -Config ([pscustomobject]@{ Path = $dir; InheritPermissions = $false; RemoveUnlistedPermissions = $true; Permissions = @($fullControl) }) -WhatIf 6>$null
+
+            (Get-Acl -LiteralPath $dir).Sddl | Should -Be $sddl
+            $changes = $WinDSCRunResults[0].Changes -join "`n"
+            $changes | Should -Match 'turn off inheritance'
+            $changes | Should -Match 'for NT AUTHORITY\\SYSTEM, which is not in the configuration'
+            $changes | Should -Not -Match ([regex]::Escape("for $currentUser,"))
+        }
+    }
+
     Context '-WhatIf (review I1)' {
 
         It 'does not create a missing folder' {

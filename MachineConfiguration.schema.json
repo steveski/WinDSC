@@ -113,6 +113,14 @@
           "type": "array",
           "items": { "$ref": "#/definitions/ntfsPermission" }
         },
+        "InheritPermissions": {
+          "description": "false turns off inheritance from the parent folder, keeping the inherited rules as explicit rules; true turns it back on. Leave out to keep the folder as it is.",
+          "type": "boolean"
+        },
+        "RemoveUnlistedPermissions": {
+          "description": "true removes explicit NTFS rules for accounts not in Permissions. Inherited rules stay unless InheritPermissions is false. Default false.",
+          "type": "boolean"
+        },
         "Shares": {
           "type": "array",
           "items": { "$ref": "#/definitions/share" }

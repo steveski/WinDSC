@@ -264,6 +264,37 @@ Describe 'Test-WinDSCConfiguration' {
             $errors | Should -Not -Match 'Shares\[0\]'
         }
 
+        It 'accepts InheritPermissions and RemoveUnlistedPermissions (review I6)' {
+            Get-BlockIssue ('"Directories": [ { "Path": "D:\\Data", "InheritPermissions": false, "RemoveUnlistedPermissions": true,' +
+                ' "Permissions": [ { "AccountName": "BUILTIN\\Administrators", "Access": "FullControl" }, { "AccountName": "DOMAIN\\App", "Access": "Modify" } ] } ]') |
+                Should -BeNullOrEmpty
+        }
+
+        It 'requires an account with a permission when RemoveUnlistedPermissions is set' {
+            $errors = Get-ErrorText (Get-BlockIssue ('"Directories": [ { "Path": "D:\\A", "RemoveUnlistedPermissions": true },' +
+                ' { "Path": "D:\\B", "RemoveUnlistedPermissions": true, "Permissions": [ { "AccountName": "Everyone", "Ensure": "Absent" } ] },' +
+                ' { "Path": "D:\\C", "RemoveUnlistedPermissions": false } ]'))
+            $errors | Should -Match 'Directories\[0\].RemoveUnlistedPermissions: is true but no account is granted a permission'
+            $errors | Should -Match 'Directories\[1\].RemoveUnlistedPermissions: is true'
+            $errors | Should -Not -Match 'Directories\[2\]'
+        }
+
+        It 'warns when turning off inheritance and removing unlisted rules would lock out Administrators and SYSTEM' {
+            $issues = Get-BlockIssue ('"Directories": [' +
+                ' { "Path": "D:\\A", "InheritPermissions": false, "RemoveUnlistedPermissions": true, "Permissions": [ { "AccountName": "DOMAIN\\App", "Access": "Modify" } ] },' +
+                ' { "Path": "D:\\B", "InheritPermissions": false, "RemoveUnlistedPermissions": true, "Permissions": [ { "AccountName": "SYSTEM", "Access": "FullControl" } ] },' +
+                ' { "Path": "D:\\C", "RemoveUnlistedPermissions": true, "Permissions": [ { "AccountName": "DOMAIN\\App", "Access": "Modify" } ] } ]')
+            $warnings = Get-WarningText $issues
+            $warnings | Should -Match 'Directories\[0\].RemoveUnlistedPermissions: .*neither Administrators nor SYSTEM'
+            $warnings | Should -Not -Match 'Directories\[[12]\]'
+            Get-ErrorText $issues | Should -BeNullOrEmpty
+        }
+
+        It 'rejects InheritPermissions that is not true or false' {
+            Get-ErrorText (Get-BlockIssue '"Directories": [ { "Path": "D:\\A", "InheritPermissions": "no" } ]') |
+                Should -Match 'Directories\[0\].InheritPermissions'
+        }
+
         It 'checks host names in Hosts' {
             $errors = Get-ErrorText (Get-BlockIssue '"Hosts": [ { "HostName": "a#b", "IpAddress": "10.0.0.1" }, { "HostName": "ok.local", "IpAddress": "10.0.0.2" } ]')
             $errors | Should -Match "Hosts\[0\].HostName: 'a#b' is not a valid host name"
@@ -363,6 +394,9 @@ Describe 'Test-WinDSCProtectedPath (review V8)' {
     It 'protects <path>' -TestCases @(
         @{ Path = 'C:\' }
         @{ Path = 'C:' }
+        @{ Path = 'C:Sites' }
+        @{ Path = 'Sites\Old' }
+        @{ Path = '\Sites' }
         @{ Path = '\\server\share' }
         @{ Path = $env:SystemRoot }
         @{ Path = (Join-Path $env:SystemRoot 'Temp\x') }

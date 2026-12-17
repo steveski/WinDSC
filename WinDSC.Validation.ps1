@@ -430,6 +430,17 @@ function Test-WinDSCBlockRule {
                     }
                 }
             }
+
+            # RemoveUnlistedPermissions needs at least one account that keeps access (review I6).
+            if ($directory.RemoveUnlistedPermissions -eq $true) {
+                $grantedAccounts = @(@($directory.Permissions) | Where-Object { (Get-WinDSCJsonType $_) -eq 'object' -and -not (Test-WinDSCIsAbsent $_) -and (Test-WinDSCHasValue $_.AccountName) } | ForEach-Object { $_.AccountName })
+                if ($grantedAccounts.Count -eq 0) {
+                    $Issues.Add((New-WinDSCIssue -Severity Error -Path "$directoryPath.RemoveUnlistedPermissions" -Message "is true but no account is granted a permission in Permissions; list at least one"))
+                } elseif ($directory.InheritPermissions -eq $false -and
+                    -not @($grantedAccounts | Where-Object { $_ -match '^((BUILTIN|NT AUTHORITY)\\)?(Administrators|SYSTEM)$|^S-1-5-(18|32-544)$' })) {
+                    $Issues.Add((New-WinDSCIssue -Severity Warning -Path "$directoryPath.RemoveUnlistedPermissions" -Message "with InheritPermissions false removes every rule not listed, and neither Administrators nor SYSTEM is listed; they lose access to the folder"))
+                }
+            }
         }
 
         # Shares: RemoveUnlistedAccess needs at least one account that keeps access.

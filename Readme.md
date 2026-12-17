@@ -105,6 +105,8 @@ Manages standard FileSystem folders, attributes, explicit NTFS Security ACLs, an
     - `"Read"`
     - `"Write"`
   - `"Ensure"` (String) - `"Present"` (default) to grant/update access, `"Absent"` to actively revoke access.
+- `"InheritPermissions"` (Bool) - `false` turns off inheritance from the parent folder, keeping the inherited rules as explicit rules; `true` turns it back on. Omit to leave it as it is.
+- `"RemoveUnlistedPermissions"` (Bool) - `true` removes explicit NTFS rules for accounts not in `Permissions`. Default false.
 - `"Shares"` (Array of Objects) - **SMB File Sharing:**
   - Multiple shares can be hosted over the same directory.
   - `"Name"` (String) - The exposed network share name.
