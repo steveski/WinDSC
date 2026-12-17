@@ -59,6 +59,7 @@ The changes from the code review, December 2026 (commits `d3b5fa2` to the presen
   - `TargetRoles`, with the server's roles from `-Roles` or the `WINDSC_ROLES` environment variable;
   - `Test-MachineConfiguration.ps1 -Roles`;
   - the run's roles shown and in the report (`Roles`).
+- Integration tests against a real server: `tests\Invoke-Tests.ps1 -Integration`, set up as in `docs/INTEGRATION_TESTS.md` (I8).
 - The hosts file is backed up to `hosts.windsc.bak`, and a root `web.config` to `web.config.windsc.bak`, before they are changed.
 - Server-wide settings are also written to the 32-bit root `web.config` (B22).
 
@@ -73,7 +74,8 @@ The changes from the code review, December 2026 (commits `d3b5fa2` to the presen
   - private key files were left behind;
   - non-ASCII text in the configuration was mangled;
   - pools could get an empty identity;
-  - `"Path": "C:"` with `Ensure: Absent` could delete the current folder.
+  - `"Path": "C:"` with `Ensure: Absent` could delete the current folder;
+  - a folder removed with `Ensure: Absent` left its listed shares behind.
 
 ### Security
 

@@ -372,6 +372,23 @@ Describe 'Ensure-Directory.ps1' {
             }
         }
 
+        It 'removes the listed shares of a folder it deletes, but not a share of another folder' {
+            Set-Content -LiteralPath (Join-Path $dir 'f.txt') -Value 'x'
+            Mock Remove-SmbShare {}
+            Mock Get-SmbShare { [pscustomobject]@{ Name = 'Data'; Path = "$dir\" } } -ParameterFilter { $Name -eq 'Data' }
+            Mock Get-SmbShare { [pscustomobject]@{ Name = 'Sub'; Path = "$dir\sub" } } -ParameterFilter { $Name -eq 'Sub' }
+            Mock Get-SmbShare { [pscustomobject]@{ Name = 'Other'; Path = "$dir-other" } } -ParameterFilter { $Name -eq 'Other' }
+
+            Invoke-EnsureDirectory @{ Path = $dir; Ensure = 'Absent'; Shares = @(
+                    [pscustomobject]@{ Name = 'Data' }, [pscustomobject]@{ Name = 'Sub' }, [pscustomobject]@{ Name = 'Other' }, [pscustomobject]@{ Name = 'Gone' }) }
+
+            Test-Path -LiteralPath $dir | Should -BeFalse
+            Should -Invoke Remove-SmbShare -Times 1 -Exactly -ParameterFilter { $Name -eq 'Data' }
+            Should -Invoke Remove-SmbShare -Times 1 -Exactly -ParameterFilter { $Name -eq 'Sub' }
+            Should -Invoke Remove-SmbShare -Times 2 -Exactly
+            $WinDSCRunResults[0].Changes | Should -Contain 'Removed share Data'
+        }
+
         It 'gives only Administrators access to a share without permissions' {
             Invoke-EnsureDirectory @{ Path = $dir; Share = [pscustomobject]@{ Name = 'Data' } }
 

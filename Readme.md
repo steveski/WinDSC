@@ -4,7 +4,7 @@ A modular, highly generic, JSON-driven PowerShell Configuration-as-Code suite fo
 
 This repository allows you to define complex Server Features, Directories, Networking (Hosts), Event Logs, Application Pools, Websites, and Nested Web Applications entirely through a single JSON configuration file. It implements idempotency, automatically preventing configuration drift and safely executing across clustered Node environments based on targeting logic.
 
-**Documentation:** the [user guide](docs/USER_GUIDE.md) covers installation, the full configuration reference, secrets, the Azure DevOps pipeline and troubleshooting. The [code review](docs/CODE_REVIEW.md) lists the bugs found and fixed, and the open ideas. Changes are listed in the [changelog](CHANGELOG.md).
+**Documentation:** the [user guide](docs/USER_GUIDE.md) covers installation, the full configuration reference, secrets, the Azure DevOps pipeline and troubleshooting. The [code review](docs/CODE_REVIEW.md) lists the bugs found and fixed, and the open ideas. Changes are listed in the [changelog](CHANGELOG.md). [Integration tests](docs/INTEGRATION_TESTS.md) explains how to set up a test server and run the tests against real IIS.
 
 ## Overview
 

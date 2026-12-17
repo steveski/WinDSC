@@ -70,6 +70,28 @@ if ($ensureDir -eq "Absent") {
         return
     }
 
+    # The shares listed on the folder are removed first; otherwise they would be left
+    # pointing at a folder that no longer exists. A listed share that points somewhere
+    # else is not this folder's, and is left alone.
+    $listedShares = @(@($Config.Share) + @($Config.Shares) | Where-Object { $_ -and $_.Name })
+    foreach ($shareConfig in $listedShares) {
+        $existing = Get-SmbShare -Name $shareConfig.Name -ErrorAction SilentlyContinue
+        if (-not $existing) { continue }
+        $folder = $Config.Path.TrimEnd('\')
+        if ($existing.Path.TrimEnd('\') -ne $folder -and -not $existing.Path.StartsWith("$folder\", [System.StringComparison]::OrdinalIgnoreCase)) {
+            Write-Verbose "Share $($shareConfig.Name) points to $($existing.Path), not to this folder; it is left alone."
+            continue
+        }
+        try {
+            if ($PSCmdlet.ShouldProcess($shareConfig.Name, "Remove share")) {
+                Remove-SmbShare -Name $shareConfig.Name -Force -ErrorAction Stop
+            }
+            Add-WinDSCChange -Result $result -Description "Removed share $($shareConfig.Name)"
+        } catch {
+            Add-WinDSCFailure -Result $result -Message "Failed to remove share $($shareConfig.Name) before deleting the folder. Error: $_"
+        }
+    }
+
     if (Test-Path -Path $Config.Path) {
         if ($PSCmdlet.ShouldProcess($Config.Path, "Remove folder and its contents")) {
             Write-Verbose "Directory exists and Ensure is Absent. Removing: $($Config.Path)"

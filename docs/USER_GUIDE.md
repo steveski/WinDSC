@@ -332,7 +332,7 @@ Supported on: app pools, websites, web apps, directories, NTFS permissions, shar
 | `"Present"` (default) | Create the resource if missing and update it to match. |
 | `"Absent"` | Remove the resource if it exists. Only the identifying property is needed (`Name`, `SiteName`, `Path`, `HostName`, `AccountName`, `Thumbprint`). |
 
-> ⚠ `Absent` is destructive. A directory with `"Ensure": "Absent"` is deleted **recursively, with all its contents**. Drive roots, system folders and the folders that contain them are refused (see [4.4](#44-validation-before-anything-is-applied)), but any other folder is deleted. A website with `Absent` is removed from IIS, but its content folder is left on disk.
+> ⚠ `Absent` is destructive. A directory with `"Ensure": "Absent"` is deleted **recursively, with all its contents**. Drive roots, system folders and the folders that contain them are refused (see [4.4](#44-validation-before-anything-is-applied)), but any other folder is deleted. The shares listed on the folder (`Share`, `Shares`) are removed with it; other shares of the folder are left, pointing at a folder that no longer exists. A website with `Absent` is removed from IIS, but its content folder is left on disk.
 
 ### 6.3 `TargetMachineNames` and `TargetRoles` — *array of string*
 
@@ -1063,6 +1063,8 @@ Install-Module PSScriptAnalyzer -Scope CurrentUser
 ```
 
 To lint without running the tests: `Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\PSScriptAnalyzerSettings.psd1`.
+
+**Integration tests** run the real scripts against real IIS, certificates, shares, the hosts file and the event log: a first run, a second run that must change nothing, drift found by `-WhatIf`, an exported site applied again, and removal. They change the server, so they run only on a disposable test server, with `.\tests\Invoke-Tests.ps1 -Integration`. [docs/INTEGRATION_TESTS.md](INTEGRATION_TESTS.md) explains how to set one up.
 
 In the pipeline the tools are downloaded from the PowerShell Gallery on every build. If your build agents have no internet access, pre-install both modules on the agents (or publish them to an internal feed). Then remove the *Get test tools* step and the `-ModulePath` argument.
 

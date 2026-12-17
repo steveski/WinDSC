@@ -138,7 +138,7 @@ Support `"Purge": true` or `"Exact": true` on a folder's `Permissions`, so expli
 Collect `RestartNeeded` from feature changes, report it, and optionally reboot (`-AllowReboot`) or set a pipeline variable. Reorder: Features → Certificates → App pools → Directories → Sites → the rest. Alternatively, build a small dependency graph.
 
 ### I8. Testing and CI
-✅ **Done** (except the integration tests): `tests\` holds a Pester 5 suite of 80 tests plus PSScriptAnalyzer checks, run by `tests\Invoke-Tests.ps1` and by the build stage of the pipeline. It found B28 on its first run. Reintroducing B1 or B12 makes the suite fail.
+✅ **Done.** Integration tests are in `tests\Integration`, run with `tests\Invoke-Tests.ps1 -Integration` on a disposable server (`docs/INTEGRATION_TESTS.md`): create, second run unchanged, drift with `-WhatIf`, export applied again, removal. They have **not been run yet**: no test server was available. Writing them found that a folder removed with `Absent` left its listed shares behind; fixed. `tests\` holds a Pester 5 suite of 80 tests plus PSScriptAnalyzer checks, run by `tests\Invoke-Tests.ps1` and by the build stage of the pipeline. It found B28 on its first run. Reintroducing B1 or B12 makes the suite fail.
 
 - **PSScriptAnalyzer** in the build stage. It would have caught B1 at once.
 - **Pester** unit tests with mocked `WebAdministration` and `SmbShare` cmdlets for key parsing, binding diffing and hosts-file rewriting. Pure-function tests need no IIS.
@@ -186,4 +186,5 @@ Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add
 12. ~~**I9**~~ — done.
 13. ~~**Low findings, I12**~~ — done, except a LICENSE and version tags.
 14. ~~**I11**~~ — done.
-15. ~~**I10**~~ — done. Next: the integration tests of I8, which need a test server.
+15. ~~**I10**~~ — done.
+16. ~~**I8 integration tests**~~ — written; run them on a test server (`docs/INTEGRATION_TESTS.md`). Left: I2 (optional), a LICENSE and version tags.
