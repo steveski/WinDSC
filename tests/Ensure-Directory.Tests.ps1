@@ -34,6 +34,22 @@ Describe 'Ensure-Directory.ps1' {
         Test-Path -LiteralPath $dir -PathType Container | Should -BeTrue
     }
 
+    It 'treats [ and ] in a path literally, never as wildcards' {
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        $lookAlike = Join-Path $dir 'App1'
+        $bracketed = Join-Path $dir 'App[1]'
+        New-Item -ItemType Directory -Path $lookAlike | Out-Null
+
+        Invoke-EnsureDirectory @{ Path = $bracketed; Ensure = 'Absent' }
+        Test-Path -LiteralPath $lookAlike | Should -BeTrue
+
+        Invoke-EnsureDirectory @{ Path = $bracketed }
+        Test-Path -LiteralPath $bracketed | Should -BeTrue
+        Invoke-EnsureDirectory @{ Path = $bracketed; Ensure = 'Absent' }
+        Test-Path -LiteralPath $bracketed | Should -BeFalse
+        Test-Path -LiteralPath $lookAlike | Should -BeTrue
+    }
+
     It 'removes a folder and its contents with Ensure = Absent' {
         New-Item -ItemType Directory -Path $dir | Out-Null
         Set-Content -Path (Join-Path $dir 'file.txt') -Value 'x'

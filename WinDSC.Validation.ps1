@@ -380,6 +380,31 @@ function Test-WinDSCVirtualDirectoryRule {
     Add-WinDSCDuplicateIssue -Entries $keys -What 'Virtual directory' -Issues $Issues
 }
 
+# Target entries that can never match a server: [ or ] in a name, or a #{Token}# (tokens
+# are not resolved in TargetMachineNames or TargetRoles). Returns objects with Path and
+# Message.
+function Get-WinDSCTargetProblem {
+    [CmdletBinding()]
+    param (
+        [object]$Block,
+        [string]$Path
+    )
+
+    foreach ($field in 'TargetMachineNames', 'TargetRoles') {
+        $i = 0
+        foreach ($entry in @($Block.$field)) {
+            if ($entry -is [string]) {
+                if ($entry -match '#\{.*?\}#') {
+                    [pscustomobject]@{ Path = "$Path.$field[$i]"; Message = "'$entry' is a token; tokens are not resolved in $field" }
+                } elseif ($field -eq 'TargetMachineNames' -and $entry -match '[\[\]]') {
+                    [pscustomobject]@{ Path = "$Path.$field[$i]"; Message = "'$entry' contains [ or ]; computer names cannot, and the only wildcards are * and ?" }
+                }
+            }
+            $i++
+        }
+    }
+}
+
 function Test-WinDSCBlockRule {
     [CmdletBinding()]
     param (
@@ -393,12 +418,8 @@ function Test-WinDSCBlockRule {
     $names | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object {
         $Issues.Add((New-WinDSCIssue -Severity Warning -Path "$Path.TargetMachineNames" -Message "'$($_.Name)' is listed more than once"))
     }
-    $i = 0
-    foreach ($name in @($Block.TargetMachineNames)) {
-        if ($name -is [string] -and $name -match '[\[\]]') {
-            $Issues.Add((New-WinDSCIssue -Severity Error -Path "$Path.TargetMachineNames[$i]" -Message "'$name' contains [ or ]; computer names cannot, and the only wildcards are * and ?"))
-        }
-        $i++
+    foreach ($problem in @(Get-WinDSCTargetProblem -Block $Block -Path $Path)) {
+        $Issues.Add((New-WinDSCIssue -Severity Error -Path $problem.Path -Message $problem.Message))
     }
     $roles = @($Block.TargetRoles | Where-Object { $_ -is [string] })
     $roles | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object {
@@ -406,6 +427,42 @@ function Test-WinDSCBlockRule {
     }
     if ($null -eq $Block.PSObject.Properties['TargetMachineNames'] -and $null -eq $Block.PSObject.Properties['TargetRoles']) {
         $Issues.Add((New-WinDSCIssue -Severity Error -Path $Path -Message "needs TargetMachineNames, TargetRoles or both; without them it applies to no server"))
+    }
+
+    # Collection values in AdvancedSettings cannot be compared with what IIS has, so they
+    # are written on every run and always reported as a change; a WhatIf run or the
+    # nightly drift check then always finds drift.
+    $settingsSets = @()
+    $j = 0
+    foreach ($pool in @($Block.IISAppPools)) {
+        if ((Get-WinDSCJsonType $pool) -eq 'object') { $settingsSets += [pscustomobject]@{ Path = "$Path.IISAppPools[$j].AdvancedSettings"; Value = $pool.AdvancedSettings } }
+        $j++
+    }
+    $j = 0
+    foreach ($site in @($Block.IISWebSites)) {
+        if ((Get-WinDSCJsonType $site) -eq 'object') {
+            $settingsSets += [pscustomobject]@{ Path = "$Path.IISWebSites[$j].AdvancedSettings"; Value = $site.AdvancedSettings }
+            $k = 0
+            foreach ($app in @($site.WebApps)) {
+                if ((Get-WinDSCJsonType $app) -eq 'object') { $settingsSets += [pscustomobject]@{ Path = "$Path.IISWebSites[$j].WebApps[$k].AdvancedSettings"; Value = $app.AdvancedSettings } }
+                $k++
+            }
+        }
+        $j++
+    }
+    foreach ($set in $settingsSets) {
+        $entries = if ((Get-WinDSCJsonType $set.Value) -eq 'array') { @($set.Value) } else { @(, $set.Value) }
+        $n = 0
+        foreach ($entry in $entries) {
+            $entryPath = if ((Get-WinDSCJsonType $set.Value) -eq 'array') { "$($set.Path)[$n]" } else { $set.Path }
+            $n++
+            if ((Get-WinDSCJsonType $entry) -ne 'object') { continue }
+            foreach ($member in Get-WinDSCObjectMember $entry) {
+                if ((Get-WinDSCJsonType $member.Value) -eq 'array') {
+                    $Issues.Add((New-WinDSCIssue -Severity Warning -Path (Join-WinDSCPath $entryPath $member.Name) -Message "is a collection: it cannot be compared with the server, so it is written on every run and always reported as a change (and as drift by a WhatIf run)"))
+                }
+            }
+        }
     }
 
     # Server-wide settings must be configuration paths.
@@ -756,6 +813,12 @@ function Test-WinDSCConfiguration {
     for ($i = 0; $i -lt $blocks.Count; $i++) {
         if (-not $MachineName -or (Test-WinDSCBlockTarget -Block $blocks[$i] -MachineName $MachineName -Roles $Roles)) {
             $selected += [pscustomobject]@{ Index = $i; Block = $blocks[$i] }
+        } elseif ((Get-WinDSCJsonType $blocks[$i]) -eq 'object') {
+            # Not for this machine, so not checked; but a target that can never match is
+            # worth a warning here too: it is why a server finds no configuration.
+            foreach ($problem in @(Get-WinDSCTargetProblem -Block $blocks[$i] -Path "[$i]")) {
+                $issues.Add((New-WinDSCIssue -Severity Warning -Path $problem.Path -Message "$($problem.Message), so this block applies to no server"))
+            }
         }
     }
 

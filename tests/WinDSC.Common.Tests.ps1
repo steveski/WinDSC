@@ -34,6 +34,13 @@ Describe 'Get-WinDSCSecret (review I3)' {
     It 'returns $null when neither has it' {
         Get-WinDSCSecret -Name 'WinDscTestSecret' | Should -BeNullOrEmpty
     }
+
+    It 'treats an undefined Azure DevOps variable, passed as $(Name), as missing' {
+        $env:WinDscTestSecret = '$(WinDscTestSecret)'
+        Get-WinDSCSecret -Name 'WinDscTestSecret' | Should -BeNullOrEmpty
+        $env:WinDscTestSecret = 'pa$(s)word'
+        Get-WinDSCSecret -Name 'WinDscTestSecret' | Should -Be 'pa$(s)word'
+    }
 }
 
 Describe 'Resolve-WinDSCToken (review I3, B23)' {
@@ -447,11 +454,31 @@ Describe 'run log helpers (review I11)' {
             $sids | Should -Be $expected
         }
 
+        It 'warns when others can read an existing folder' {
+            New-Item -ItemType Directory -Path $folder | Out-Null
+            $acl = Get-Acl -LiteralPath $folder
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                (New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-545'), 'ReadAndExecute', 'Allow')))
+            (Get-Item -LiteralPath $folder).SetAccessControl($acl)
+
+            [void](Start-WinDSCTranscript -Folder $folder -WarningVariable warnings -WarningAction SilentlyContinue)
+            $warnings | Should -Match 'can be read by .*BUILTIN\\Users'
+        }
+
         It 'leaves the permissions of an existing folder alone' {
             New-Item -ItemType Directory -Path $folder | Out-Null
+            # Only the current account and Administrators, so there is nothing to warn about.
+            $acl = Get-Acl -LiteralPath $folder
+            $acl.SetAccessRuleProtection($true, $false)
+            foreach ($sid in 'S-1-5-32-544', [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
+                $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                    (New-Object System.Security.Principal.SecurityIdentifier $sid), 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+            }
+            (Get-Item -LiteralPath $folder).SetAccessControl($acl)
             $before = (Get-Acl -LiteralPath $folder).Sddl
-            [void](Start-WinDSCTranscript -Folder $folder)
+            [void](Start-WinDSCTranscript -Folder $folder -WarningVariable warnings)
             (Get-Acl -LiteralPath $folder).Sddl | Should -Be $before
+            Get-WinDSCLogFolderExposure -Folder $folder | Should -BeNullOrEmpty
         }
 
         It 'deletes WinDSC logs older than the retention, and nothing else' {

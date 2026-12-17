@@ -100,7 +100,9 @@ Original proposal: add `[CmdletBinding(SupportsShouldProcess)]` to every script 
 ### I2. Turn the scripts into a module with a resource interface
 Combine the `Ensure-*.ps1` files into a `WinDSC` module where each resource has `Test-` and `Set-` functions. This removes four copies of `Convert-ToHashtable` and three copies of the advanced-settings loop in `Ensure-Website.ps1`. It also gives one shared implementation of the configuration-path key split (which would have prevented B15), path handling based on `$PSScriptRoot` (B16), and one error-handling policy (B17).
 
-*Partly done with I1:* `WinDSC.Common.ps1` now holds the single copy of `Convert-ToHashtable`, the configuration-path split, compare-then-set for IIS properties, and the result/error policy. The site and application advanced-settings loops share one function. A module with `Test-`/`Set-` pairs is still the end goal.
+*Partly done with I1:* `WinDSC.Common.ps1` now holds the single copy of `Convert-ToHashtable`, the configuration-path split, compare-then-set for IIS properties, and the result/error policy. The site and application advanced-settings loops share one function.
+
+*Deferred (December 2026):* the scripts stay as scripts. The pipeline runs them from the artifact it downloads to the agent's working folder on each server, which needs no installation, and the helpers they share are loaded from `$PSScriptRoot`. Revisit if WinDSC is to be published as a module or used from other tools.
 
 ### I3. Proper secrets handling
 ✅ **Done.** Each app pool has its own `IdentityName` and `PasswordKey` (built-in identities need no password). `PasswordKey` and `#{Name}#` tokens are read from an environment variable, or from SecretManagement (`Get-Secret`). The orchestrator resolves tokens in memory, only in this machine's blocks, and exits 1 before applying anything if one has no value. The pipeline no longer runs `Convert-Tokens.ps1`. `-SvcAccount`/`-SvcAccountPwd` are kept, deprecated, for older configurations. Values of properties named `*password*` or `*key` are hidden in messages.
@@ -175,7 +177,7 @@ Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add
 1. ~~**V1, B1**~~ — done.
 2. ~~**B2–B6, B13, V2, V3**~~ — done.
 3. ~~**B7–B12, B14, B15** (and B27)~~ — done.
-4. ~~**I8 (ScriptAnalyzer + Pester)**~~ — done (integration tests still to do).
+4. ~~**I8 (ScriptAnalyzer + Pester)**~~ — done (integration tests: step 16).
 5. ~~**I1**~~ — done (with B16, B17, B19–B21, B29, B30).
 6. ~~**I3**~~ — done (with B23, B31, V4).
 7. ~~**I4**~~ — done (with V8).
@@ -187,4 +189,44 @@ Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add
 13. ~~**Low findings, I12**~~ — done, except a LICENSE and version tags.
 14. ~~**I11**~~ — done.
 15. ~~**I10**~~ — done.
-16. ~~**I8 integration tests**~~ — written; run them on a test server (`docs/INTEGRATION_TESTS.md`). Left: I2 (optional), a LICENSE and version tags.
+16. ~~**I8 integration tests**~~ — written; run them on a test server (`docs/INTEGRATION_TESTS.md`). Left: a LICENSE and version tags. I2 is deferred (see I2).
+17. ~~**Second review**~~ — done (section 5).
+
+---
+
+## 5. Second review (December 2026)
+
+A fresh review of the whole repository after I2–I12, looking for new bugs, inconsistencies between scripts, documentation and schema, and leftovers. Every finding below is fixed, with a unit test where one can run without a server, unless marked otherwise.
+
+### Resources
+
+| # | Finding | Status |
+|---|---|---|
+| R1 | A site or application without `AppPool` was compared with an empty pool: reported `Changed` on every run, and could clear the pool. | Fixed: without `AppPool`, a new site or application gets IIS's default, and an existing one keeps its pool. |
+| R2 | `Ensure-Directory` passed the folder path to `Test-Path`, `Remove-Item`, `Get-Item` and `Get-Acl` as a wildcard path. `[` and `]` matched other folders: an `Absent` folder `D:\App[1]` could delete `D:\App1`. | Fixed: `-LiteralPath`. |
+| R3 | Changing a host name's IP rewrote its whole line, moving the other names on it; a name on several lines was duplicated. | Fixed: the name leaves the old line (which keeps its other names and comment), and one line with the configured IP is left. |
+| R4 | A thumbprint to remove was not cleaned like one to install: pasted from the certificate dialog (invisible mark, spaces, lower case) it matched nothing, silently. | Fixed: cleaned with `ConvertTo-WinDSCThumbprint`; a value that is not 40 hexadecimal digits is `Failed`. |
+| R5 | Private key `Accounts` without a domain (`NETWORK SERVICE`) never matched their rule (`NT AUTHORITY\NETWORK SERVICE`), so they were granted again, and reported `Changed`, on every run. | Fixed: matched with or without the domain, and rights from several rules are combined. |
+| R6 | A feature in `InstallPending` (or `UninstallPending`) state was installed (or uninstalled) again on every run until the restart. | Fixed: reported `Unchanged` with *restart needed to finish*. |
+| R7 | The export writes the root application's own settings as the site's `applicationDefaults.*`, which every application inherits. | Documented as a limitation (User Guide section 11): a configuration has no other place for them. |
+
+### Orchestrator and validation
+
+| # | Finding | Status |
+|---|---|---|
+| C1 | Secrets in the log: the deprecated `-SvcAccountPwd` was not hidden; an existing log folder kept whatever permissions it had; with `-AllowReboot` and a short delay, the server could restart before the log was redacted. | Fixed: the password is hidden like token values; a warning names anyone else who can read or owns the folder; the restart comes at least 15 seconds after the run. |
+| C2 | The report and the event were written before the restart was scheduled: a restart that failed left them saying *Succeeded*, with exit code 1. | Fixed: the restart is scheduled first; a failure makes the run `Failed`, with the reason in the report. |
+| C3 | A target that can never match (`[`/`]` in a name, a `#{Token}#` in a target) was only checked for the machine's own blocks; on other servers they silently found no configuration. | Fixed: tokens in targets are errors; on a server, such targets in other blocks are warnings that name the block. |
+| C4 | `-Help` listed only some causes of exit code 1. | Fixed. |
+| C5 | An undefined Azure DevOps variable reaches the script as the text `$(Name)`, which became the token's value or the password. | Fixed: such a value counts as missing. |
+
+### Pipeline and documentation
+
+| # | Finding | Status |
+|---|---|---|
+| D1 | **Security.** The Deploy stage ran WhatIf runs from any branch. A run executes its branch's scripts as Administrator on every server with the pipeline's secrets, and a branch's code need not respect `-WhatIf`. | Fixed: deploys only from `main`. The User Guide adds a Branch control check per environment. **Behaviour change.** |
+| D2 | The integration test checked `.PrivateKey`, which is null for CNG keys. | Fixed: `.HasPrivateKey`. |
+| D3 | Collections in `AdvancedSettings` (the sample's `recycling.periodicRestart.schedule`) cannot be compared, so every run, and every nightly drift check, reported them as changed. | Validation warning; removed from the sample and examples; documented. Comparing collections is left for later. |
+| D4–D12 | Stale or wrong statements: a broken anchor in `INTEGRATION_TESTS.md`; the time zone "stops the run"; the OAuth token requirement; `.gitignore` and PFX files; schedules and per-environment files; the exit-code table; an error message; application bindings in the Readme; the commit the guide applies to. | Fixed. |
+
+The integration tests now also exercise R4 (the `Absent` certificate uses a pasted-style thumbprint) and R5 (`NETWORK SERVICE` without a domain, checked by the second run), and remove the HTTP.sys certificate binding at the end. They have not been run yet: run them on a test server (`docs/INTEGRATION_TESTS.md`).

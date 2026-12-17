@@ -114,6 +114,9 @@ Describe 'WinDSC on a real server (review I8)' -Skip:([bool]$skipReason) {
                     PasswordKey        = 'WinDSCIT_PfxPassword'
                     ManageForAccount   = 'Computer'
                     ReadAccessAccounts = @("IIS AppPool\$pool")
+                    # A name without its domain must match its rule, or it is granted
+                    # again on every run (the second test checks).
+                    Accounts           = [pscustomobject]@{ 'NETWORK SERVICE' = 'Read' }
                 })
             Directories        = @(
                 [pscustomobject]@{
@@ -155,7 +158,8 @@ Describe 'WinDSC on a real server (review I8)' -Skip:([bool]$skipReason) {
             TargetMachineNames = @($env:COMPUTERNAME)
             IISWebSites        = @([pscustomobject]@{ SiteName = $site; Ensure = 'Absent' })
             IISAppPools        = @([pscustomobject]@{ Name = $pool; Ensure = 'Absent' })
-            Certificates       = @([pscustomobject]@{ Name = 'WinDSCIT'; Thumbprint = $thumbprint; ManageForAccount = 'Computer'; Ensure = 'Absent' })
+            # As pasted from the certificate dialog: an invisible mark, lower case, spaces.
+            Certificates       = @([pscustomobject]@{ Name = 'WinDSCIT'; Thumbprint = ([string][char]0x200E + ($thumbprint.ToLowerInvariant() -replace '(..)', '$1 ').Trim()); ManageForAccount = 'Computer'; Ensure = 'Absent' })
             Directories        = @([pscustomobject]@{ Path = $root; Ensure = 'Absent'; Shares = @([pscustomobject]@{ Name = $share }) })
             Hosts              = @([pscustomobject]@{ HostName = $hostName; Ensure = 'Absent' })
             EventLogs          = [pscustomobject]@{ $source = [pscustomobject]@{ Ensure = 'Absent' } }
@@ -171,6 +175,8 @@ Describe 'WinDSC on a real server (review I8)' -Skip:([bool]$skipReason) {
         if ($thumbprint -and (Test-Path "Cert:\LocalMachine\My\$thumbprint")) { Remove-Item "Cert:\LocalMachine\My\$thumbprint" -DeleteKey }
         if ([System.Diagnostics.EventLog]::SourceExists($source)) { [System.Diagnostics.EventLog]::DeleteEventSource($source) }
         if ($hostsBefore) { [System.IO.File]::WriteAllBytes($hostsPath, $hostsBefore) }
+        # The SNI certificate binding in HTTP.sys, which removing a site may leave.
+        & netsh.exe http delete sslcert "hostnameport=${hostName}:18443" 2>&1 | Out-Null
         Remove-Item Env:\WinDSCIT_PfxPassword -ErrorAction SilentlyContinue
     }
 
@@ -198,7 +204,8 @@ Describe 'WinDSC on a real server (review I8)' -Skip:([bool]$skipReason) {
         @(Get-SmbShareAccess -Name $share | ForEach-Object AccountName) | Should -Not -Contain 'Everyone'
 
         Test-Path "Cert:\LocalMachine\My\$thumbprint" | Should -BeTrue
-        (Get-Item "Cert:\LocalMachine\My\$thumbprint").PrivateKey | Should -Not -BeNullOrEmpty
+        # PrivateKey is null for CNG keys on .NET Framework; HasPrivateKey is not.
+        (Get-Item "Cert:\LocalMachine\My\$thumbprint").HasPrivateKey | Should -BeTrue
         Get-Content -LiteralPath $hostsPath | Where-Object { $_ -match "^\s*127\.0\.0\.1\s+$([regex]::Escape($hostName))\s*$" } | Should -Not -BeNullOrEmpty
         [System.Diagnostics.EventLog]::SourceExists($source) | Should -BeTrue
 

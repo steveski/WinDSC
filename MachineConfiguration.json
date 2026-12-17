@@ -28,11 +28,7 @@
             "AdvancedSettings": {
                 "StartMode": "AlwaysRunning",
                 "QueueLength": 3123,
-                "ProcessModel.idleTimeout": "00:25:00",
-                "recycling.periodicRestart.schedule": [
-                    { "value": "02:00:00" },
-                    { "value": "15:00:00" }
-                ]
+                "ProcessModel.idleTimeout": "00:25:00"
             }
         }
     ],

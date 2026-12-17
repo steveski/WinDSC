@@ -42,11 +42,24 @@ Describe 'Ensure-Hosts.ps1' {
         Get-Content $hostsFile -Raw | Should -Be $afterFirst
     }
 
-    It 'updates the IP of an existing name and keeps the other names and comment on that line' {
+    It 'moves only the configured name to the new IP; the other names on its line keep theirs' {
         Invoke-EnsureHosts @([pscustomobject]@{ HostName = 'site1.local'; IpAddress = '10.0.0.9' })
-        $line = Get-HostsLines | Where-Object { $_ -match 'site1\.local' }
-        $line | Should -Match '^10\.0\.0\.9\s+site1\.local\s+site1-alias\.local'
-        $line | Should -Match '# web farm'
+        $lines = Get-HostsLines
+        $lines | Should -Contain "10.0.0.9`tsite1.local"
+        $alias = $lines | Where-Object { $_ -match 'site1-alias\.local' }
+        $alias | Should -Match '^10\.0\.0\.5\s+site1-alias\.local'
+        $alias | Should -Match '# web farm'
+        $alias | Should -Not -Match 'site1\.local\s'
+
+        $before = Get-Content $hostsFile -Raw
+        Invoke-EnsureHosts @([pscustomobject]@{ HostName = 'site1.local'; IpAddress = '10.0.0.9' })
+        Get-Content $hostsFile -Raw | Should -Be $before
+    }
+
+    It 'leaves one line for a name that was on several lines with other IPs' {
+        Add-Content -Path $hostsFile -Value "10.0.0.6`tsite1.local"
+        Invoke-EnsureHosts @([pscustomobject]@{ HostName = 'site1.local'; IpAddress = '10.0.0.9' })
+        @(Get-HostsLines | Where-Object { $_ -match '(^|\s)site1\.local(\s|$)' }) | Should -Be @("10.0.0.9`tsite1.local")
     }
 
     It 'removes only the named host from a shared line (Ensure = Absent)' {

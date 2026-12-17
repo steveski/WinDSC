@@ -9,7 +9,7 @@ The normal test suite (`tests\Invoke-Tests.ps1`) mocks IIS, the certificate stor
 - `Ensure: Absent` removes everything, and a second removal run has nothing to do;
 - the run's summary event (1000, or 1001 for drift) and log file are written.
 
-> ⚠ **Only on a disposable server, or a VM you can roll back to a checkpoint.** The tests create, change and remove real IIS objects, certificates, shares, a hosts entry and an event source. They clean up after themselves, but a test run that is interrupted can leave things behind (see [Clean-up by hand](#clean-up-by-hand)).
+> ⚠ **Only on a disposable server, or a VM you can roll back to a checkpoint.** The tests create, change and remove real IIS objects, certificates, shares, a hosts entry and an event source. They clean up after themselves, but a test run that is interrupted can leave things behind (see [Clean-up by hand](#5-clean-up-by-hand)).
 
 ---
 
@@ -23,7 +23,8 @@ The normal test suite (`tests\Invoke-Tests.ps1`) mocks IIS, the certificate stor
 | Folders | `C:\WinDSCIT` and its subfolders |
 | Share | `WinDSCIT-Share` |
 | Certificate | a self-signed certificate for `windscit.local` in `Cert:\LocalMachine\My`, created by the tests |
-| Hosts file | an entry for `windscit.local`; the file is restored at the end |
+| Hosts file | an entry for `windscit.local`; the file is restored at the end. WinDSC's backup, `hosts.windsc.bak` in the same folder, is left |
+| HTTP.sys | the certificate binding for `windscit.local:18443`; removed at the end |
 | Event log | event source `WinDSCIT-Source`; events of source `WinDSC` stay in the Application log |
 | Windows features | none are installed or removed. If `Web-Server` is installed (Windows Server), the tests check that WinDSC leaves it alone. |
 
@@ -127,6 +128,7 @@ if (Get-Website -Name WinDSCIT-Site) { Remove-Website -Name WinDSCIT-Site }
 if (Test-Path IIS:\AppPools\WinDSCIT-Pool) { Remove-WebAppPool -Name WinDSCIT-Pool }
 if (Get-SmbShare -Name WinDSCIT-Share -ErrorAction SilentlyContinue) { Remove-SmbShare -Name WinDSCIT-Share -Force }
 Remove-Item C:\WinDSCIT -Recurse -Force -ErrorAction SilentlyContinue
+netsh http delete sslcert hostnameport=windscit.local:18443
 Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq 'CN=windscit.local' | Remove-Item -DeleteKey
 if ([Diagnostics.EventLog]::SourceExists('WinDSCIT-Source')) { [Diagnostics.EventLog]::DeleteEventSource('WinDSCIT-Source') }
 # Hosts file: remove the windscit.local line, or restore hosts.windsc.bak from the same folder

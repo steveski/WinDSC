@@ -275,8 +275,12 @@ Describe 'Export-IISConfiguration.ps1 (review B25)' {
         @($configuration).Count | Should -Be 1
         $configuration[0].TargetMachineNames | Should -Be @($env:COMPUTERNAME)
         $issues = @(Test-WinDSCConfiguration -Configuration $configuration -SchemaPath $schemaPath -MachineName $env:COMPUTERNAME)
-        ($issues | ForEach-Object { "$($_.Severity) $($_.Path): $($_.Message)" }) -join "`n" | Should -BeNullOrEmpty
-        @($warnings | Where-Object { "$_" -match 'Check the export' }).Count | Should -Be 0
+        # Collections, such as a pool's recycling schedule, are exported faithfully, with the
+        # warning that it is rewritten on every run. Nothing else.
+        $others = @($issues | Where-Object { -not ($_.Severity -eq 'Warning' -and $_.Message -like 'is a collection*') })
+        ($others | ForEach-Object { "$($_.Severity) $($_.Path): $($_.Message)" }) -join "`n" | Should -BeNullOrEmpty
+        @($issues | Where-Object { $_.Message -like 'is a collection*' }).Count | Should -BeGreaterThan 0
+        @($warnings | Where-Object { "$_" -match 'Check the export' -and "$_" -notmatch 'is a collection' }).Count | Should -Be 0
     }
 
     It 'warns when the export does not pass the configuration checks' {

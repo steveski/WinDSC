@@ -18,13 +18,16 @@ The changes from the code review, December 2026 (commits `d3b5fa2` to the presen
 - **App pool runtime settings** (`ManagedRuntimeVersion`, `ManagedPipelineMode`, `Enable32BitAppOnWin64`) are changed only when configured. Before, omitting them reset the pool.
 - **Unchanged settings are not written again**, so a second run reports *Unchanged*.
 - **Pipeline:**
-  - It changes servers only for runs of `main`. WhatIf runs may come from any branch.
+  - It deploys only for runs of `main`, WhatIf runs included: a run executes its branch's scripts as Administrator with the pipeline's secrets. Other branches get the tests and the configuration check.
   - It deploys to one server at a time by default (`maxParallel`).
   - A nightly scheduled WhatIf run reports drift.
   - Certificates are downloaded with `DownloadSecureFile@1`, so each secure file must be authorised for the pipeline and listed in `certificateFiles`.
 - **Ignored properties are reported.** `EventId` and `Level` on event sources, `Type` and `AdministrativeShare` on shares, and `Bindings` on applications now produce validation warnings. Remove them.
 - **Some names and paths are refused.** IIS names containing `[` or `]`, relative folder paths, and deleting drive roots, system folders or the WinDSC folder are refused.
 - **Every run leaves a log file and an event on the server.** The orchestrator writes a transcript to `C:\ProgramData\WinDSC\Logs` (deleted after 30 days) and a summary event to the Application log, source `WinDSC`, which it creates on the first run. Turn them off with `-NoTranscript` and `-NoEventLog`.
+- **Pipeline variables that are not defined** (passed as the literal text `$(Name)`) count as missing: a token using one stops the run before anything is applied.
+- **Collections in `AdvancedSettings`** (such as `recycling.periodicRestart.schedule`) produce a validation warning: they are rewritten and reported as a change on every run, so a drift check always shows them. The sample no longer uses one.
+- **A restart with `-AllowReboot` comes at least 15 seconds after the run**, so its log, report and event are complete first.
 - **A block may target roles instead of names** (`TargetRoles`), so `TargetMachineNames` is no longer required; a block needs one of them. `TargetMachineNames` entries with `*` or `?` are now wildcards, and `[` or `]` are refused.
 - **The `-ResultPath` report** is written also when nothing was applied, has new fields `Outcome`, `Message` and `TranscriptPath`, and shows the values of `#{Name}#` tokens as `***`.
 
@@ -75,13 +78,22 @@ The changes from the code review, December 2026 (commits `d3b5fa2` to the presen
   - non-ASCII text in the configuration was mangled;
   - pools could get an empty identity;
   - `"Path": "C:"` with `Ensure: Absent` could delete the current folder;
-  - a folder removed with `Ensure: Absent` left its listed shares behind.
+  - a folder removed with `Ensure: Absent` left its listed shares behind;
+  - a site or application without `AppPool` was reported as changed on every run;
+  - `[` and `]` in a folder path were wildcards: an `Absent` folder could delete a look-alike folder;
+  - changing the IP of a host name moved the other names on its line too;
+  - a certificate thumbprint to remove, pasted from the certificate dialog, matched nothing;
+  - private key `Accounts` given without a domain (`Users`, `NETWORK SERVICE`) were granted again on every run;
+  - a Windows feature waiting for a restart was installed again on every run;
+  - a restart that could not be scheduled left a report and event saying the run succeeded.
 
 ### Security
 
 - Passwords are no longer written to logs (V1) or passed on the command line (V2). Resolved configurations are not left on servers (V3), and the sample has no literal password (V4).
 - Secure files are downloaded with their pipeline authorisation enforced (V6).
-- Token values are shown as `***` in the server's log file, its events and the report (I11).
+- Token values are shown as `***` in the server's log file, its events and the report (I11), and so is the deprecated `-SvcAccountPwd`.
+- The run warns when its existing log folder can be read, or is owned, by anyone other than SYSTEM, Administrators and the account running it.
+- The pipeline deploys only from `main`, WhatIf runs included (see *Upgrading*).
 - Share defaults (V7), protected folders (V8), export redaction (V10), host-name checks (V11) and feature-file removal (V12): see *Upgrading* above.
 
 ## Before the review (February to July 2026, up to `46752c3`)

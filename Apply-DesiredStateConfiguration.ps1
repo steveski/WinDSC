@@ -56,6 +56,7 @@
 
 .PARAMETER RebootDelaySeconds
     Seconds between the end of the run and the restart, with -AllowReboot. Default 60.
+    At least 15 are used, so the run can finish its log, report and event first.
 
 .PARAMETER LogFolder
     Folder for the run's log (a transcript of everything the run shows), one file per
@@ -170,8 +171,8 @@ function Show-Usage {
     Write-Host ""
     Write-Host "#{Name}# tokens are read from the environment variable Name, or from Get-Secret."
     Write-Host ""
-    Write-Host "Exit code: 0 = success, 1 = configuration unreadable, a token without a value,"
-    Write-Host "           or a resource failed."
+    Write-Host "Exit code: 0 = success, 1 = configuration unreadable or not valid, a token"
+    Write-Host "           without a value, a resource failed, or the restart could not be scheduled."
     Write-Host ""
     Write-Host "Examples:"
     Write-Host "  .\Apply-DesiredStateConfiguration.ps1"
@@ -205,6 +206,8 @@ $matchFound = $false
 $pendingRestart = @()
 # Values of the #{Name}# tokens used, hidden from the log, the event and the report.
 $tokenValues = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+# The deprecated -SvcAccountPwd is hidden the same way.
+if ($SvcAccountPwd) { [void]$tokenValues.Add($SvcAccountPwd) }
 $runRecorded = $false
 
 # --- Run log (review I11) ---
@@ -507,16 +510,25 @@ if ($results.Count -gt 0) {
 }
 
 $outcome = if (-not $matchFound) { 'NoConfiguration' } elseif ($failedCount -gt 0) { 'Failed' } else { 'Succeeded' }
-# The report and the event first: with -AllowReboot the server may restart soon after.
-Save-WinDSCRunRecord -Outcome $outcome
 
-# Report a needed restart, and restart with -AllowReboot.
-[void](Invoke-WinDSCRestartPolicy -Results $results -AllowReboot:$AllowReboot -DelaySeconds $RebootDelaySeconds)
+# Report a needed restart, and restart with -AllowReboot. At least 15 seconds later, so
+# the report, the event and the log (with token values hidden) are finished first. A
+# restart that cannot be scheduled fails the run, and the record says why.
+$restartError = $null
+try {
+    [void](Invoke-WinDSCRestartPolicy -Results $results -AllowReboot:$AllowReboot -DelaySeconds ([Math]::Max($RebootDelaySeconds, 15)))
+} catch {
+    $restartError = "The restart could not be scheduled: $_"
+    Write-Host $restartError -ForegroundColor Red
+}
+if ($restartError) { $outcome = 'Failed' }
+Save-WinDSCRunRecord -Outcome $outcome -Message $restartError
 
 if (-not $matchFound) {
     Write-Warning "No configuration found for machine: $currentMachine$roleText in $ConfigurationPath"
-} elseif ($failedCount -gt 0) {
-    Write-Host "Configuration finished with $failedCount failed resource(s)." -ForegroundColor Red
+    if ($restartError) { Exit-WinDSCRun -ExitCode 1 -Outcome $outcome }
+} elseif ($failedCount -gt 0 -or $restartError) {
+    if ($failedCount -gt 0) { Write-Host "Configuration finished with $failedCount failed resource(s)." -ForegroundColor Red }
     Exit-WinDSCRun -ExitCode 1 -Outcome $outcome
 } elseif ($WhatIfPreference) {
     if ($changedCount -gt 0 -and $env:TF_BUILD) {

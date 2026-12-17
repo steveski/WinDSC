@@ -467,6 +467,33 @@ Describe 'Ensure-Website.ps1' {
             $WinDSCRunResults[0].Status | Should -Be 'Unchanged'
         }
 
+        It 'leaves the pool of a site and an application alone when AppPool is not configured' {
+            $iis.SiteExists = $true
+            $content = Join-Path $TestDrive 'site1'
+            Mock Get-Item { [pscustomobject]@{ physicalPath = $content; applicationPool = 'Pool1' } } -ParameterFilter { "$Path" -like 'IIS:*' }
+            Mock Get-WebBinding { [pscustomobject]@{ protocol = 'http'; bindingInformation = '*:80:site1.local' } }
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+
+            $config = New-SiteConfig -Extra @{ WebApps = @([pscustomobject]@{ Name = 'api'; ContentPath = $content }) }
+            $config.PSObject.Properties.Remove('AppPool')
+            & $script -Config $config
+
+            Should -Invoke Set-ItemProperty -Times 0 -Exactly
+            $WinDSCRunResults[0].Status | Should -Be 'Unchanged'
+        }
+
+        It 'creates a site and an application without AppPool, leaving the pool to IIS' {
+            Mock New-WebApplication {}
+            $config = New-SiteConfig -Extra @{ WebApps = @([pscustomobject]@{ Name = 'api'; ContentPath = (Join-Path $TestDrive 'api') }) }
+            $config.PSObject.Properties.Remove('AppPool')
+            Mock Test-Path { $false } -ParameterFilter { "$Path" -eq 'IIS:\Sites\Site1/api' }
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            & $script -Config $config 3>$null
+
+            Should -Invoke New-Website -Times 1 -Exactly -ParameterFilter { -not $PSBoundParameters.ContainsKey('ApplicationPool') }
+            Should -Invoke New-WebApplication -Times 1 -Exactly -ParameterFilter { -not $PSBoundParameters.ContainsKey('ApplicationPool') }
+        }
+
         It 'reports a failed property as Failed and carries on' {
             $iis.SiteExists = $true
             Mock Get-Item { [pscustomobject]@{ physicalPath = (Join-Path $TestDrive 'site1'); applicationPool = 'Pool1' } } -ParameterFilter { "$Path" -like 'IIS:*' }

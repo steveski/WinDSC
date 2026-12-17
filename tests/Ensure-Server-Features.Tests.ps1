@@ -20,6 +20,24 @@ Describe 'Ensure-Server-Features.ps1' {
         $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
     }
 
+    It 'does not install again a feature waiting for a restart, and reports the restart' {
+        Mock Get-WindowsFeature { [pscustomobject]@{ Name = $Name; InstallState = 'InstallPending' } }
+        & $script -Config ([pscustomobject]@{ EnabledFeatures = @('Web-Server'); DisabledFeatures = @() }) 3>$null
+
+        Should -Invoke Install-WindowsFeature -Times 0 -Exactly
+        $WinDSCRunResults[0].Status | Should -Be 'Unchanged'
+        $WinDSCRunResults[0].RestartNeeded | Should -BeTrue
+    }
+
+    It 'does not uninstall again a feature waiting for a restart, and reports the restart' {
+        Mock Get-WindowsFeature { [pscustomobject]@{ Name = $Name; InstallState = 'UninstallPending' } }
+        & $script -Config ([pscustomobject]@{ DisabledFeatures = @('Web-Server') }) 3>$null
+
+        Should -Invoke Uninstall-WindowsFeature -Times 0 -Exactly
+        $WinDSCRunResults[0].Status | Should -Be 'Unchanged'
+        $WinDSCRunResults[0].RestartNeeded | Should -BeTrue
+    }
+
     It 'installs a feature that is not installed' {
         Mock Get-WindowsFeature { [pscustomobject]@{ Name = $Name; InstallState = 'Available' } }
         & $script -Config ([pscustomobject]@{ EnabledFeatures = @('Web-Server') })

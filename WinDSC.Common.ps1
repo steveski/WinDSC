@@ -190,7 +190,9 @@ function Set-WinDSCIISProperty {
 #   1. an environment variable of that name (how Azure DevOps passes pipeline variables);
 #   2. the PowerShell SecretManagement module (Get-Secret), when it is installed and a
 #      vault is registered, for servers that are configured without a pipeline.
-# Returns $null when neither has it.
+# Returns $null when neither has it. An environment value that is just "$(Name)" counts
+# as missing: it is what an Azure DevOps env: mapping passes when the variable is not
+# defined, and it used to become the password.
 function Get-WinDSCSecret {
     [CmdletBinding()]
     [OutputType([string])]
@@ -200,7 +202,8 @@ function Get-WinDSCSecret {
     )
 
     $value = [Environment]::GetEnvironmentVariable($Name)
-    if ($null -ne $value) { return $value }
+    if ($null -ne $value -and $value -notmatch '^\$\([^)]*\)$') { return $value }
+    if ($null -ne $value) { Write-Verbose "Environment variable $Name holds '$value': the pipeline variable is not defined." }
 
     if (Get-Command -Name Get-Secret -ErrorAction SilentlyContinue) {
         try {
@@ -748,6 +751,11 @@ function Start-WinDSCTranscript {
             }
             # Created with its permissions in one step, so it is never readable by others.
             [void][System.IO.Directory]::CreateDirectory($Folder, $security)
+        } else {
+            $exposure = Get-WinDSCLogFolderExposure -Folder $Folder
+            if ($exposure) {
+                Write-Warning "The log folder $Folder $exposure. A run's log shows configuration details, and holds token values until the run ends. Restrict it to SYSTEM and Administrators, or delete it so the next run creates it."
+            }
         }
 
         if ($RetentionDays -gt 0) {
@@ -764,6 +772,40 @@ function Start-WinDSCTranscript {
         Write-Warning "Could not start the run log in ${Folder}: $($_.Exception.Message) The run carries on without it."
         return $null
     }
+}
+
+# Says who else can read an existing log folder, or owns it, or returns $null when only
+# SYSTEM, Administrators, the account running WinDSC, CREATOR OWNER and TrustedInstaller
+# can. A folder made by someone else before the first run could be read by them.
+function Get-WinDSCLogFolderExposure {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Folder
+    )
+
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-3-0',
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464',
+        [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+    $acl = Get-Acl -LiteralPath $Folder
+    $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    $readers = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object {
+            $_.AccessControlType -eq 'Allow' -and
+            ($_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::ReadData) -and
+            $trusted -notcontains $_.IdentityReference.Value
+        } | ForEach-Object {
+            try { $_.IdentityReference.Translate([System.Security.Principal.NTAccount]).Value } catch { $_.IdentityReference.Value }
+        } | Sort-Object -Unique)
+
+    $problems = @()
+    if ($trusted -notcontains $owner) {
+        $ownerName = try { (New-Object System.Security.Principal.SecurityIdentifier $owner).Translate([System.Security.Principal.NTAccount]).Value } catch { $owner }
+        $problems += "is owned by $ownerName"
+    }
+    if ($readers.Count -gt 0) { $problems += "can be read by $($readers -join ', ')" }
+    if ($problems.Count -eq 0) { return $null }
+    $problems -join ' and '
 }
 
 # Stops the transcript started by Start-WinDSCTranscript and replaces the values of

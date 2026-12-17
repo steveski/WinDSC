@@ -357,9 +357,10 @@ if (-not (Test-Path $sitePath)) {
             IPAddress       = $ipAddress
             HostHeader      = $hostHeader
             PhysicalPath    = $Config.ContentPath
-            ApplicationPool = $Config.AppPool
             Force           = $true
         }
+        # Without AppPool, IIS uses its default pool.
+        if ($Config.AppPool) { $newSiteParams.ApplicationPool = $Config.AppPool }
         if ($protocol -eq "https") {
             $newSiteParams.Ssl = $true
             if ($null -ne $firstBinding.SslFlags) { $newSiteParams.SslFlags = [int]$firstBinding.SslFlags }
@@ -394,8 +395,8 @@ if (-not (Test-Path $sitePath)) {
         Add-WinDSCChange -Result $result -Description $description
     }
 
-    # Update AppPool if changed
-    if ($site.applicationPool -ne $Config.AppPool) {
+    # Update AppPool if changed. Without AppPool the site keeps the pool it has.
+    if ($Config.AppPool -and $site.applicationPool -ne $Config.AppPool) {
         $description = "Set applicationPool from '$($site.applicationPool)' to '$($Config.AppPool)'"
         if ($PSCmdlet.ShouldProcess($siteName, $description)) {
             Set-ItemProperty $sitePath -Name applicationPool -Value $Config.AppPool
@@ -524,7 +525,10 @@ foreach ($appConfig in @($Config.WebApps)) {
         if ($PSCmdlet.ShouldProcess("$siteName/$appName", "Create web application")) {
             Write-Verbose "Creating WebApp $appName"
             if (-not (Test-Path $appConfig.ContentPath)) { New-Item -Path $appConfig.ContentPath -ItemType Directory -Force | Out-Null }
-            New-WebApplication -Name $appName -Site $siteName -PhysicalPath $appConfig.ContentPath -ApplicationPool $appConfig.AppPool | Out-Null
+            # Without AppPool, the application uses its site's pool.
+            $newAppParams = @{ Name = $appName; Site = $siteName; PhysicalPath = $appConfig.ContentPath }
+            if ($appConfig.AppPool) { $newAppParams.ApplicationPool = $appConfig.AppPool }
+            New-WebApplication @newAppParams | Out-Null
         }
         Add-WinDSCChange -Result $result -Description "Created application $appName"
 
@@ -545,7 +549,7 @@ foreach ($appConfig in @($Config.WebApps)) {
             }
             Add-WinDSCChange -Result $result -Description $description
         }
-        if ($app.applicationPool -ne $appConfig.AppPool) {
+        if ($appConfig.AppPool -and $app.applicationPool -ne $appConfig.AppPool) {
             $description = "Set applicationPool of application $appName to '$($appConfig.AppPool)'"
             if ($PSCmdlet.ShouldProcess("$siteName/$appName", $description)) {
                 Set-ItemProperty $fullPath -Name applicationPool -Value $appConfig.AppPool

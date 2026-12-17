@@ -5,7 +5,7 @@
 | | |
 |---|---|
 | Document version | 1.0 |
-| Applies to | Repository `main` at commit `46752c3` |
+| Applies to | WinDSC after the December 2026 code review (see `CHANGELOG.md`) |
 | Date | 14 December 2026 |
 | Audience | Infrastructure engineers, DevOps engineers and release managers who provision on-premises Windows/IIS servers |
 
@@ -113,7 +113,7 @@ Despite the name, WinDSC does **not** use the PowerShell Desired State Configura
 
 - An Azure DevOps organization and project.
 - An **Environment** with each target server registered as a **Virtual machine resource**. The registration installs an agent on the server, which must run with local Administrator rights.
-- Variable groups, secure files and the *Allow scripts to access the OAuth token* setting, as described in [section 9](#9-azure-devops-pipeline-integration).
+- Variable groups and secure files, as described in [section 9](#9-azure-devops-pipeline-integration).
 
 ---
 
@@ -167,7 +167,7 @@ Every resource gets one of three results:
 | Exit code | When |
 |---|---|
 | `0` | Every resource is `Unchanged` or `Changed`, or no block targets this machine. |
-| `1` | The configuration file is missing or not valid JSON, or **any** resource `Failed`. |
+| `1` | The configuration file is missing or not valid JSON, a token has no value, the configuration is not valid (nothing is applied in these three cases), **any** resource `Failed`, or a needed restart could not be scheduled. |
 
 In the pipeline, exit code 1 fails the *Apply* step. Example summary:
 
@@ -269,7 +269,7 @@ Some changes need a restart to finish: today, installing or removing a Windows f
 - marks the resource in the summary (`restart needed to finish`) and in the `-ResultPath` report (`RestartNeeded` on the resource and for the run);
 - ends with a warning that names the resources;
 - in Azure DevOps, sets the variable `WinDSCRestartNeeded` to `true` for the job's later steps;
-- with **`-AllowReboot`**, restarts the server `-RebootDelaySeconds` (default 60) seconds after the run, so that the rest of the run and of the pipeline job can finish. The restart is logged as a planned restart for an application installation.
+- with **`-AllowReboot`**, restarts the server `-RebootDelaySeconds` (default 60, at least 15) seconds after the run, so that the rest of the run and of the pipeline job can finish. The restart is logged as a planned restart for an application installation.
 
 ```powershell
 .\Apply-DesiredStateConfiguration.ps1 -AllowReboot -RebootDelaySeconds 120
@@ -375,7 +375,7 @@ A Windows time zone ID, as listed by `Get-TimeZone -ListAvailable | Select Id`.
 "TimeZone": "AUS Eastern Standard Time"
 ```
 
-An invalid ID stops the run.
+An invalid ID makes the time zone `Failed`; the rest of the configuration is still applied, and the run exits with code 1.
 
 ### 6.5 `EnabledFeatures` / `DisabledFeatures` — *array of string*
 
@@ -389,6 +389,7 @@ Windows feature names, as listed by `Get-WindowsFeature`.
 - Enabled features are installed with `-IncludeManagementTools`.
 - Disabled features are uninstalled. Their files stay in the component store, so the feature can be installed again without media.
 - `"RemoveFeatureFiles": true` on the block also deletes those files (`Uninstall-WindowsFeature -Remove`). Installing the feature again then needs installation media or Windows Update access. Use it only to reduce the attack surface or disk use on purpose.
+- A feature that is installed (or uninstalled) and waiting for a restart is not installed again: it is reported `Unchanged`, with `restart needed to finish`.
 - If a feature change needs a restart, the feature is marked in the summary (`restart needed to finish`) and in the `-ResultPath` report (`RestartNeeded`), and the run ends with a warning. WinDSC restarts the server only when run with **`-AllowReboot`** (see [4.5](#45-restarts)).
 - A restart already pending before the run (Windows servicing, Windows Update, pending file renames) is reported at the start, because feature changes can fail until the server restarts.
 
@@ -508,6 +509,7 @@ If a share already exists but points to a different folder, the script warns and
    ```json
    "recycling.periodicRestart.schedule": [ { "value": "02:00:00" }, { "value": "15:00:00" } ]
    ```
+   A collection cannot be compared with what the server has, so it is written on **every** run and reported as a change, and a `-WhatIf` run or the nightly drift check always counts it as drift. Validation warns about it. Set such values by hand, or accept the warning.
 4. A key **with** `/` is treated as a configuration path under this pool's `<add>` element. It must start with `system.applicationHost/applicationPools/add`, and it is split at the later of the last `.` or the last `/`. For example, `"system.applicationHost/applicationPools/add.autoStart": true` or `"system.applicationHost/applicationPools/add/processModel.idleTimeout": "00:00:00"`. Other paths are skipped and reported as `Failed`. Rule 2 is usually simpler.
 
 Example:
@@ -523,8 +525,7 @@ Example:
     "StartMode": "AlwaysRunning",
     "QueueLength": 3000,
     "ProcessModel.idleTimeout": "00:00:00",
-    "recycling.periodicRestart.time": "00:00:00",
-    "recycling.periodicRestart.schedule": [ { "value": "02:00:00" } ]
+    "recycling.periodicRestart.time": "00:00:00"
   }
 }
 ```
@@ -536,7 +537,7 @@ Example:
 | `SiteName` | string | Site name. **Required.** |
 | `Ensure` | string | `Absent` removes the site. |
 | `ContentPath` | string | Physical path. **Required** for `Present`. Created if missing. |
-| `AppPool` | string | Application pool. It should be defined in `IISAppPools` or already exist. |
+| `AppPool` | string | Application pool. It should be defined in `IISAppPools` or already exist. Without it, a new site gets IIS's default pool, and an existing site keeps the pool it has. |
 | `Bindings` | array | See **Bindings** below. |
 | `RemoveUnlistedBindings` | bool | `true` removes bindings of the site that are not in `Bindings`. Default `false`: they are left in place. |
 | `FailedRequestTracing` | object | `Enabled` (bool), `LogDirectory` (string), `MaxTraceFiles` (int). |
@@ -609,7 +610,7 @@ Common recipes:
 | `Name` | string | Application path under the site, e.g. `api` → `/api`. |
 | `Ensure` | string | `Absent` removes the application. |
 | `ContentPath` | string | Physical path. Created if missing. |
-| `AppPool` | string | Application pool. |
+| `AppPool` | string | Application pool. Without it, a new application uses its site's pool, and an existing one keeps the pool it has. |
 | `AdvancedSettings` | object or array | Same rules as for sites. Configuration paths apply at `<SiteName>/<Name>`, and other keys at `IIS:\Sites\<SiteName>\<Name>`. |
 | `MachineKeys` | array | Same as for sites. |
 | `VirtualDirectories` | array | Virtual directories of the application (see below). |
@@ -634,7 +635,7 @@ A virtual directory is created if missing and its `PhysicalPath` corrected if it
 | `IpAddress` | string | **Required for `Present`.** Must be a valid IPv4 or IPv6 address. Entries with a missing or invalid address are skipped and reported as `Failed`. |
 | `Ensure` | string | `Absent` removes the name from every line it appears on. If a line has no names left, the line is removed. |
 
-If the host name already exists with a different IP, the whole line is rewritten with the new IP. Any other names on that line move with it.
+If the host name already exists with a different IP, it is taken off that line and added on a line of its own with the new IP. Other names on the old line keep their IP. If the name is on several lines, one line with the configured IP is left.
 
 Before the first change of a run, the hosts file is copied to `hosts.windsc.bak` in the same folder (`%windir%\System32\drivers\etc`). It holds the file as it was before the latest run that changed it.
 
@@ -783,7 +784,7 @@ Remove-Item Env:\TheApp_Dev
 
 ### 8.3 What must never be committed
 
-- PFX files. The `.gitignore` does not exclude `*.pfx` or `Certificates/` yet, so add them.
+- PFX files. The repository's `.gitignore` excludes `*.pfx`, `*.p12`, `*.key` and `Certificates/`; keep it that way.
 - Real passwords or machine keys. Always use tokens, or `PasswordKey` for app pools and certificates.
 - Files resolved with `Convert-Tokens.ps1`.
 
@@ -800,7 +801,7 @@ Remove-Item Env:\TheApp_Dev
 | **DeployArtifacts → Generate: tests** | Downloads Pester 5 and PSScriptAnalyzer into the agent's temp folder, runs `tests\Invoke-Tests.ps1`, and publishes the results to the run's *Tests* tab. Any failure stops the build, so nothing is deployed. |
 | **DeployArtifacts → Generate: validate** | Runs `Test-MachineConfiguration.ps1` on the `configurationFile` (default `MachineConfiguration.json`), with `-CertificateFile` set to the `certificateFiles` parameter. An error, including a certificate whose file is not in `certificateFiles`, stops the build, so an invalid configuration never reaches a server. |
 | **DeployArtifacts → Generate: package** | Copies the scripts, the schema and the `configurationFile`, renamed `MachineConfiguration.json`, into a folder and publishes them as the pipeline artifact `Server DSC Scripts`. It publishes on every branch. |
-| **Deploy** (deployment job, `rolling`) | Runs on **every VM** in environment `<environment>-<serverGroup>`, `maxParallel` servers at a time (default one). Only for runs of `main`, or for **whatIf** runs of any branch (they change nothing): |
+| **Deploy** (deployment job, `rolling`) | Runs on **every VM** in environment `<environment>-<serverGroup>`, `maxParallel` servers at a time (default one). Only for runs of `main`, **whatIf** runs included: a run executes its branch's scripts as Administrator on the servers, with the pipeline's secrets, so a run from another branch is not safe even under WhatIf. Other branches get the tests and the configuration check only: |
 | 1. Download artifact | The artifact of the same run (`buildType: current`), into `$(Pipeline.Workspace)/$(Build.DefinitionName)`. |
 | 2. Download secure files | One `DownloadSecureFile@1` task per file in the `certificateFiles` parameter. The task enforces the secure file's pipeline authorisation, saves the file in `$(Agent.TempDirectory)` and deletes it when the job ends. |
 | 3. Choose WhatIf | WhatIf when the `whatIf` parameter is ticked, and on scheduled runs unless the variable `WinDSCScheduledApply` is `true` (see [9.6](#96-scheduled-drift-check)). |
@@ -817,7 +818,7 @@ Remove-Item Env:\TheApp_Dev
 | `publishPath` | `$(Build.ArtifactStagingDirectory)/Publish` | Staging folder for the artifact. |
 | `configurationFile` | `MachineConfiguration.json` | The configuration to validate and deploy, relative to the repository root. Keep one file per environment, e.g. `Config/Dev.json` and `Config/Production.json`, and choose it when queuing. Servers receive it as `MachineConfiguration.json`. |
 | `maxParallel` | `1` | How many servers are changed at the same time: a number, or a percentage such as `25%`. With `1`, the other servers keep serving while one changes or restarts. Raise it for large environments. |
-| `whatIf` | `false` | Plan run: every server reports what would change, and nothing is changed. Read the summary in each server's *Apply* log. Can be queued from any branch. |
+| `whatIf` | `false` | Plan run: every server reports what would change, and nothing is changed. Read the summary in each server's *Apply* log. Deploys only from `main`, like a normal run. |
 | `allowReboot` | `false` | Restart a server 60 seconds after its apply step when a change needs it. Off: the need is reported in the log, and the job sets the variable `WinDSCRestartNeeded=true`. See [4.5](#45-restarts). |
 | `certificateFiles` | `[TheApp_Dev.pfx]` | The secure files to download: every `SecureFile` of a certificate to install. All of them are downloaded to every server of the run, and deleted after the job. Set the default to your own list, or pass it when queuing. |
 
@@ -836,7 +837,7 @@ Remove-Item Env:\TheApp_Dev
    - `AbsentCertificate`: `AbsentCertThumbprint_<Name>` for each certificate to remove.
    - Authorise both groups for the pipeline.
 4. **Secure files** (*Pipelines → Library → Secure files*): upload each PFX with the exact name used in `SecureFile`, and list it in the `certificateFiles` parameter. On the first run, Azure DevOps asks you to **authorise** the pipeline to use each file (or authorise it in the secure file's *Pipeline permissions*). Only authorised pipelines can download it.
-5. **Branches and approvals:** the Deploy stage changes servers only for runs of `main`. Protect `main` with branch policies. On each production environment, add an **approval** and an **exclusive lock** check (*Environments → … → Approvals and checks*), so changes are approved and two runs never deploy to the same servers at once. Approvals also apply to the scheduled run in [9.6](#96-scheduled-drift-check), so a nightly check would wait for one; to avoid that, run the check against environments without approvals, or remove the schedule.
+5. **Branches and approvals:** the Deploy stage runs only for `main`, WhatIf runs included. Protect `main` with branch policies (required reviewers), and add a **Branch control** check (allowed branch `refs/heads/main`) to each environment, so another pipeline or a changed copy of this one cannot deploy a branch either. On each production environment, add an **approval** and an **exclusive lock** check (*Environments → … → Approvals and checks*), so changes are approved and two runs never deploy to the same servers at once. Approvals also apply to the scheduled run in [9.6](#96-scheduled-drift-check), so a nightly check would wait for one; to avoid that, run the check against environments without approvals, or remove the schedule.
 
 ### 9.4 Secret variables and environment mapping
 
@@ -846,7 +847,7 @@ All secrets go in the `env:` block of the *Apply Desired State Configuration* st
 
 - Every secret **token** used in the JSON, under the token's name. The machine-key tokens and `AnonUserPassword` from the sample are mapped already. If you forget one, the step fails before anything is applied and lists the missing token names.
 - Every app pool **`PasswordKey`** and every certificate **`PasswordKey`**, under that name. The sample maps `SvcAccountPwd` and `TheApp_Dev`. Replace them with your own names.
-- If a mapped variable is not defined, the agent passes the literal text `$(Name)` as its value. The token is then "resolved" to that text, and the resource fails later, for example with a logon or password error.
+- If a mapped variable is not defined, the agent passes the literal text `$(Name)` as its value. WinDSC treats such a value as missing: a token stops the run before anything is applied, naming it, and an app pool or certificate password is reported as not found.
 
 ### 9.5 Running
 
@@ -893,7 +894,7 @@ WinDSC is the **post-build configuration** layer. It assumes something else has 
    - if the configuration uses roles, set the server's roles: `[Environment]::SetEnvironmentVariable('WINDSC_ROLES', 'Web', 'Machine')`.
 3. **Declare** the server, unless a pattern or role already covers it: add its name to `TargetMachineNames` in the right configuration block, and commit through a pull request.
 4. **Configure:** queue the pipeline for that environment/server group. Each server picks its own blocks. With a naming convention (`WEB*`) or roles, a new server needs no change to the configuration at all.
-5. **Re-run** the pipeline whenever the configuration changes, and on a schedule if you want drift corrected regularly (add a `schedules:` trigger).
+5. **Re-run** the pipeline whenever the configuration changes, and on a schedule: the pipeline's nightly run checks for drift (see [9.6](#96-scheduled-drift-check)).
 
 ### 10.3 Alternative: without Azure DevOps
 
@@ -917,11 +918,11 @@ finally {
 
 ### 10.4 Organising configuration
 
-- **One file per environment** (`Config\Dev.json`, `Config\Prod.json`), passed with `-ConfigurationPath`. Update the pipeline's copy step to include the `Config` folder.
+- **One file per environment** (`Config\Dev.json`, `Config\Prod.json`), chosen with the pipeline's `configurationFile` parameter (or `-ConfigurationPath` by hand).
 - **One block per server role** inside each file (web front-end, API, batch): with `TargetRoles`, or with a naming pattern in `TargetMachineNames` (`WEB*`), so new servers need no change to the file. A baseline block for every server can use `"TargetMachineNames": ["*"]`.
 - **Use tokens** for anything that differs by environment or is secret.
 - **Review changes** through pull requests. An `Absent` entry, a `DisabledFeatures` entry or a directory removal can be destructive.
-- **Check every configuration file in the build:** the pipeline checks `MachineConfiguration.json`. With one file per environment, add a `Test-MachineConfiguration.ps1` call for each, or loop over `Config\*.json`.
+- **Check every configuration file in the build:** the pipeline checks the `configurationFile` it deploys. To catch mistakes in the other environments' files sooner, add a `Test-MachineConfiguration.ps1` call for each, or loop over `Config\*.json`.
 
 ### 10.5 Onboarding an existing server
 
@@ -958,7 +959,8 @@ The script checks the export against the schema and the configuration rules (as 
 - bindings that are not `IP:Port:Host`, such as `net.tcp`;
 - virtual directory settings other than the physical path, such as a connect-as user on a virtual directory below the root;
 - web.config sections of the site or its applications (`system.webServer/...`, `system.web/...`, such as authentication) are **not** exported and not warned about. Add them by hand as `AdvancedSettings` configuration paths;
-- settings set in `applicationPoolDefaults` or `siteDefaults` rather than on the pool or site are treated as defaults and not exported.
+- settings set in `applicationPoolDefaults` or `siteDefaults` rather than on the pool or site are treated as defaults and not exported;
+- settings of the site's root application and root directory (such as `preloadEnabled`) are exported as the site's `applicationDefaults.*` and `virtualDirectoryDefaults.*`, because a configuration has no other place for them. Applied, they set the defaults, which every application of the site inherits unless it sets its own, and the first run reports them as a change where the defaults differed.
 
 **Passwords are not exported.** An app pool that runs as an account gets `IdentityName` and a `PasswordKey` named `<pool>_password`. Every other setting whose name ends in `password`, such as a connect-as password, is replaced by a token named after where it was found, for example `#{Site1_AdvancedSettings_virtualDirectoryDefaults_password}#`. The script lists these names at the end. Store the real values as secrets under those names (see [section 7](#7-token-substitution)). With `-OutputFile`, the export is written only to the file, not to the console, so it does not end up in transcripts or pipeline logs.
 
@@ -966,7 +968,7 @@ Before committing the file:
 
 - Replace values that differ between servers or environments (paths, host names, certificate thumbprints, user names) with tokens, and set `TargetMachineNames`.
 - Other sensitive values, such as user names, are exported as they are. Review the file.
-- Applied to the server it was exported from, with `-WhatIf`, the configuration should report no changes.
+- Applied to the server it was exported from, with `-WhatIf`, the configuration should report no changes, except for collections such as a pool's `recycling.periodicRestart.schedule`, which are always reported (validation warns about them; see [6.8](#68-iisapppools--array-of-object)).
 
 ---
 
@@ -978,7 +980,7 @@ Every run of the orchestrator, with or without `-WhatIf`, leaves three records o
 
 **A log file**, a transcript of everything the run showed, in `C:\ProgramData\WinDSC\Logs\WinDSC-<date>-<time>-<process>.log`. The run's last line names it.
 
-- The folder is created readable only by SYSTEM, Administrators and the account running WinDSC, because the log shows the configuration's details. A folder that already exists keeps its permissions.
+- The folder is created readable only by SYSTEM, Administrators and the account running WinDSC, because the log shows the configuration's details. A folder that already exists keeps its permissions, but the run warns if anyone else can read it or owns it (someone could have created it before the first run): restrict it, or delete it so the next run creates it.
 - Logs older than 30 days are deleted at the start of each run: `-LogRetentionDays <days>`, or `0` to keep them all.
 - `-LogFolder <folder>` writes them elsewhere. `-NoTranscript` writes none.
 - If the log cannot be written, the run warns and carries on.
@@ -1015,7 +1017,7 @@ Use `-Verbose` for per-resource detail. To find out what happened, start with th
 | `WARNING: Configuration [0]….X: is not a known property and is ignored` | A misspelt property name. It has no effect until the spelling is fixed. |
 | `… stopped with an error: …` in the summary | A helper script stopped part-way. The resources it had finished are listed separately. The message names the cause. |
 | `Failed to parse JSON configuration file` | A syntax error in the file, for example an unescaped `\` or `"`. Validate with `Get-Content file -Raw \| ConvertFrom-Json`. Token values cannot cause this. |
-| `Failed to set property 'X' … Check property spelling/casing!` | The property does not exist at that path. Check its name in `%windir%\System32\inetsrv\config\schema\IIS_schema.xml`, or with `Get-ItemProperty IIS:\Sites\<site> \| fl *`. |
+| `Failed to set … Check the property name and casing.` | The property does not exist at that path. Check its name in `%windir%\System32\inetsrv\config\schema\IIS_schema.xml`, or with `Get-ItemProperty IIS:\Sites\<site> \| fl *`. |
 | `IdentityName '…' needs a PasswordKey` | The pool names an account but no password source. Add `PasswordKey`. |
 | `no password found for '…'` (app pool) | The environment variable or secret named by the pool's `PasswordKey` does not exist in the process (see [9.4](#94-secret-variables-and-environment-mapping)). |
 | `Certificate file not found` | The PFX is not in the certificate folder (`Certificates` next to the scripts, or `-CertificateFolder`). In the pipeline: the file is missing from `certificateFiles`. The certificate is reported as `Failed` and the run continues. |
@@ -1024,7 +1026,7 @@ Use `-Verbose` for per-resource detail. To find out what happened, start with th
 | `No certificate with thumbprint … in Cert:\LocalMachine\My for binding …` | The certificate is not in the store. Import it with `Certificates` in the same block (they run before sites), or check the thumbprint. With `CertificateSubject`, the certificate must also be valid now and have a private key. |
 | `… has no private key` (binding) | The certificate was imported without its key, e.g. from a `.cer` file. Import the PFX. |
 | `No password found for <file>.pfx` | The environment variable or secret named by the certificate's `PasswordKey` does not exist in the process (see [9.4](#94-secret-variables-and-environment-mapping)). |
-| App pool fails to start with a logon failure | Wrong password, or the pipeline variable named by `PasswordKey` is not defined (the pool then gets the text `$(Name)`). |
+| App pool fails to start with a logon failure | Wrong password for the account. |
 | Feature installed but not working | A reboot is pending. Check `Get-WindowsFeature` and restart. |
 
 ### 12.3 Testing a configuration safely
@@ -1155,8 +1157,7 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
         "AdvancedSettings": {
           "StartMode": "AlwaysRunning",
           "ProcessModel.idleTimeout": "00:00:00",
-          "recycling.periodicRestart.time": "00:00:00",
-          "recycling.periodicRestart.schedule": [ { "value": "03:00:00" } ]
+          "recycling.periodicRestart.time": "00:00:00"
         }
       }
     ],

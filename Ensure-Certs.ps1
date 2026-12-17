@@ -82,7 +82,14 @@ foreach ($cert in $Config) {
             Complete-WinDSCResult -Result $result
             continue
         }
-        $thumbprintToRemove = $cert.Thumbprint -replace "\s",""
+        # Also drops the invisible marks a thumbprint copied from the certificate
+        # dialog carries, which made it match nothing.
+        $thumbprintToRemove = ConvertTo-WinDSCThumbprint $cert.Thumbprint
+        if (-not $thumbprintToRemove) {
+            Add-WinDSCFailure -Result $result -Message "Thumbprint '$($cert.Thumbprint)' is not 40 hexadecimal digits. Cannot remove."
+            Complete-WinDSCResult -Result $result
+            continue
+        }
         $result.Name = $thumbprintToRemove
 
         Write-Verbose "Ensuring certificate ($thumbprintToRemove) is removed from $storeLocation\My"
@@ -256,24 +263,27 @@ foreach ($cert in $Config) {
 
                         $requiredRight = $permissionMap[$permission]
 
-                        # Get existing allow rule for this account
-                        $existingRule = $acl.Access | Where-Object {
-                            $_.IdentityReference -eq $account -and
-                            $_.AccessControlType -eq 'Allow'
-                        }
+                        # The account's allow rules, matched like ReadAccessAccounts above, so a
+                        # bare name ("Users") matches "BUILTIN\Users"; their rights combined.
+                        $existingRules = @($acl.Access | Where-Object {
+                                $_.AccessControlType -eq 'Allow' -and
+                                ($_.IdentityReference.Value -eq $account -or $_.IdentityReference.Value.EndsWith("\$account", [System.StringComparison]::OrdinalIgnoreCase))
+                            })
 
                         $needsUpdate = $true
                         $replace = $false
 
-                        if ($existingRule) {
+                        if ($existingRules.Count -gt 0) {
+                            $existingRights = [System.Security.AccessControl.FileSystemRights]0
+                            foreach ($existingRule in $existingRules) { $existingRights = $existingRights -bor $existingRule.FileSystemRights }
 
                             $hasFullControl =
-                                ($existingRule.FileSystemRights -band
+                                ($existingRights -band
                                 [System.Security.AccessControl.FileSystemRights]::FullControl) -eq
                                 [System.Security.AccessControl.FileSystemRights]::FullControl
 
                             $hasReadOnly =
-                                ($existingRule.FileSystemRights -band
+                                ($existingRights -band
                                 [System.Security.AccessControl.FileSystemRights]::ReadAndExecute) -eq
                                 [System.Security.AccessControl.FileSystemRights]::ReadAndExecute -and
                                 -not $hasFullControl

@@ -66,6 +66,21 @@ Describe 'Ensure-Certs.ps1' {
             ($warnings -join "`n") | Should -Match 'missing SecureFile, PasswordKey, or ManageForAccount'
         }
 
+        It 'reports a thumbprint to remove that is not 40 hexadecimal digits' {
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            & $script -CertificateFolder $certFolder -Config @([pscustomobject]@{ Ensure = 'Absent'; Thumbprint = 'ABC123'; ManageForAccount = 'User' }) 3>$null 6>$null
+            $WinDSCRunResults[0].Status | Should -Be 'Failed'
+            $WinDSCRunResults[0].Errors[0] | Should -Match 'not 40 hexadecimal digits'
+        }
+
+        It 'cleans a pasted thumbprint (spaces, lower case, invisible marks) before looking for it' {
+            $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+            $pasted = [string][char]0x200E + ('ab ' * 20)
+            & $script -CertificateFolder $certFolder -Config @([pscustomobject]@{ Ensure = 'Absent'; Thumbprint = $pasted; ManageForAccount = 'User' }) -WhatIf 3>$null 6>$null
+            $WinDSCRunResults[0].Name | Should -BeExactly ('AB' * 20)
+            $WinDSCRunResults[0].Status | Should -Not -Be 'Failed'
+        }
+
         It 'warns when Ensure = Absent has no thumbprint' {
             $warnings = & $script -CertificateFolder $certFolder -Config @([pscustomobject]@{ Ensure = 'Absent'; ManageForAccount = 'Computer' }) 3>&1 6>$null
             ($warnings -join "`n") | Should -Match 'Thumbprint is missing'

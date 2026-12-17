@@ -89,6 +89,15 @@ if ($hostsArray.Count -gt 0) {
         $matchFound = $false
         $contentModified = $false
         $newContent = @()
+        # A line that already maps the name to the configured IP: other lines that map it
+        # elsewhere just lose the name. Otherwise the first such line gets a new line.
+        $alreadyMapped = $false
+        foreach ($line in $hostsContent) {
+            $active = ($line -split '#', 2)[0]
+            $fields = @($active -split '\s+' | Where-Object { $_ -ne '' })
+            if ($fields.Count -ge 2 -and $fields[0] -eq $ip -and @($fields[1..($fields.Count - 1)]) -contains $hostname) { $alreadyMapped = $true }
+        }
+        $newLineAdded = $false
 
         foreach ($line in $hostsContent) {
             $actualLine = $line
@@ -125,15 +134,23 @@ if ($hostsArray.Count -gt 0) {
                         }
                         $contentModified = $true
                     } elseif ($lineIp -ne $ip) {
+                        # Only this name moves: the other names on the line keep their IP.
                         $changeDescription = "Change the IP address of $hostname from $lineIp to $ip"
-                        $replacementLine = "$ip"
-                        foreach ($name in $lineHostNames) {
-                            $replacementLine += "`t$name"
+                        $keptHostNames = @($lineHostNames | Where-Object { $_ -ne $hostname })
+                        if ($keptHostNames.Count -gt 0) {
+                            $replacementLine = "$lineIp"
+                            foreach ($name in $keptHostNames) {
+                                $replacementLine += "`t$name"
+                            }
+                            if ($commentIndex -ge 0) {
+                                $replacementLine += "`t" + $line.Substring($commentIndex)
+                            }
+                            $newContent += $replacementLine
                         }
-                        if ($commentIndex -ge 0) {
-                             $replacementLine += "`t" + $line.Substring($commentIndex)
+                        if (-not $alreadyMapped -and -not $newLineAdded) {
+                            $newContent += "$ip`t$hostname"
+                            $newLineAdded = $true
                         }
-                        $newContent += $replacementLine
                         $lineKept = $false
                         $contentModified = $true
                     }

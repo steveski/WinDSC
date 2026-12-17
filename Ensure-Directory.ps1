@@ -92,10 +92,10 @@ if ($ensureDir -eq "Absent") {
         }
     }
 
-    if (Test-Path -Path $Config.Path) {
+    if (Test-Path -LiteralPath $Config.Path) {
         if ($PSCmdlet.ShouldProcess($Config.Path, "Remove folder and its contents")) {
             Write-Verbose "Directory exists and Ensure is Absent. Removing: $($Config.Path)"
-            Remove-Item -Path $Config.Path -Recurse -Force
+            Remove-Item -LiteralPath $Config.Path -Recurse -Force
         }
         Add-WinDSCChange -Result $result -Description "Removed folder"
     }
@@ -103,7 +103,7 @@ if ($ensureDir -eq "Absent") {
     return # Skip the rest of the configuration
 }
 
-if (-not (Test-Path -Path $Config.Path)) {
+if (-not (Test-Path -LiteralPath $Config.Path)) {
     if ($PSCmdlet.ShouldProcess($Config.Path, "Create folder")) {
         Write-Verbose "Directory does not exist. Creating: $($Config.Path)"
         New-Item -Path $Config.Path -ItemType Directory -Force | Out-Null
@@ -113,7 +113,7 @@ if (-not (Test-Path -Path $Config.Path)) {
     Write-Verbose "Directory already exists: $($Config.Path)"
 }
 
-if (-not (Test-Path -Path $Config.Path)) {
+if (-not (Test-Path -LiteralPath $Config.Path)) {
     # Only under -WhatIf: the folder was not created, so its attributes, permissions and
     # shares cannot be compared. They would all be applied to the new folder.
     if ($Config.Attributes -or $Config.Permissions -or $Config.Share -or $Config.Shares -or
@@ -128,7 +128,7 @@ if (-not (Test-Path -Path $Config.Path)) {
 if ($Config.Attributes) {
     # -Force: without it Get-Item cannot see hidden folders, so a folder set to
     # Hidden made every later run fail here.
-    $item = Get-Item -Path $Config.Path -Force
+    $item = Get-Item -LiteralPath $Config.Path -Force
     $desiredAttributes = $item.Attributes
     $attributeChanges = @()
 
@@ -173,7 +173,7 @@ function Get-RuleAccountName {
 $inheritWanted = $Config.InheritPermissions
 $removeUnlisted = $Config.RemoveUnlistedPermissions -eq $true
 if ($Config.Permissions -or $null -ne $inheritWanted -or $removeUnlisted) {
-    $acl = Get-Acl -Path $Config.Path
+    $acl = Get-Acl -LiteralPath $Config.Path
     $aclChanges = @()
     # True under -WhatIf when inheritance would be turned off: the inherited rules would then
     # be explicit, so RemoveUnlistedPermissions must list them too.
@@ -190,12 +190,12 @@ if ($Config.Permissions -or $null -ne $inheritWanted -or $removeUnlisted) {
                 if ($PSCmdlet.ShouldProcess($Config.Path, $description)) {
                     try {
                         $acl.SetAccessRuleProtection($true, $true)
-                        (Get-Item -Path $Config.Path -Force).SetAccessControl($acl)
+                        (Get-Item -LiteralPath $Config.Path -Force).SetAccessControl($acl)
                         Add-WinDSCChange -Result $result -Description $description
                     } catch {
                         Add-WinDSCFailure -Result $result -Message "Failed to turn off inheritance on $($Config.Path): $_"
                     }
-                    $acl = Get-Acl -Path $Config.Path
+                    $acl = Get-Acl -LiteralPath $Config.Path
                 } else {
                     Add-WinDSCChange -Result $result -Description $description
                     $inheritedBecomeExplicit = $true
@@ -326,7 +326,7 @@ if ($Config.Permissions -or $null -ne $inheritWanted -or $removeUnlisted) {
                 # SetAccessControl writes only the access rules. Set-Acl also rewrites the
                 # owner and can fail with "The security identifier is not allowed to be
                 # the owner of this object".
-                (Get-Item -Path $Config.Path -Force).SetAccessControl($acl)
+                (Get-Item -LiteralPath $Config.Path -Force).SetAccessControl($acl)
                 Add-WinDSCChange -Result $result -Description $description
             } catch {
                 Add-WinDSCFailure -Result $result -Message "Failed to set permissions on $($Config.Path): $_"

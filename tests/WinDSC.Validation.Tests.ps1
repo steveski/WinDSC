@@ -328,6 +328,17 @@ Describe 'Test-WinDSCConfiguration' {
         }
     }
 
+    It 'warns about collection settings, which are reported as a change on every run' {
+        $issues = Get-BlockIssue '"IISAppPools": [ { "Name": "P", "AdvancedSettings": { "recycling.periodicRestart.schedule": [ { "value": "02:00:00" } ], "startMode": "AlwaysRunning" } } ],
+            "IISWebSites": [ { "SiteName": "S", "ContentPath": "C:\\s", "AdvancedSettings": [ { "x.list": [ 1 ] } ],
+                "WebApps": [ { "Name": "a", "ContentPath": "C:\\a", "AdvancedSettings": [ { "y.list": [ 1 ] } ] } ] } ]'
+        $warnings = Get-WarningText $issues
+        $warnings | Should -Match ([regex]::Escape("IISAppPools[0].AdvancedSettings['recycling.periodicRestart.schedule']: is a collection"))
+        $warnings | Should -Match ([regex]::Escape("IISWebSites[0].AdvancedSettings[0]['x.list']: is a collection"))
+        $warnings | Should -Match ([regex]::Escape("IISWebSites[0].WebApps[0].AdvancedSettings[0]['y.list']: is a collection"))
+        $warnings | Should -Not -Match 'startMode'
+    }
+
     Context 'rules across the blocks for one machine' {
 
         It 'warns when a resource is defined in two blocks for the same machine' {
@@ -404,6 +415,19 @@ Describe 'Test-WinDSCConfiguration' {
             $issues = Get-Issue -Json '[ { "TargetMachineNames": ["WEB0[1-3]"], "TargetRoles": ["Web", "Web"] } ]'
             Get-ErrorText $issues | Should -Match "\[0\].TargetMachineNames\[0\]: 'WEB0\[1-3\]' contains \[ or \]"
             Get-WarningText $issues | Should -Match "\[0\].TargetRoles: 'Web' is listed more than once"
+        }
+
+        It 'refuses tokens in targets, and warns on a server about targets that match nothing' {
+            $json = '[ { "TargetMachineNames": ["WEB01"] },
+                       { "TargetRoles": ["#{Role}#"] },
+                       { "TargetMachineNames": ["WEB[02]"] } ]'
+            Get-ErrorText (Get-Issue -Json $json) | Should -Match "\[1\].TargetRoles\[0\]: '#\{Role\}#' is a token"
+
+            $issues = Get-Issue -Json $json -MachineName 'WEB01'
+            Get-ErrorText $issues | Should -BeNullOrEmpty
+            $warnings = Get-WarningText $issues
+            $warnings | Should -Match "\[1\].TargetRoles\[0\]: .*so this block applies to no server"
+            $warnings | Should -Match "\[2\].TargetMachineNames\[0\]: .*so this block applies to no server"
         }
 
         It 'with -MachineName and -Roles checks the blocks for that machine and its roles (review I10)' {

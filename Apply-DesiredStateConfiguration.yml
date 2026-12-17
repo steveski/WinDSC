@@ -150,11 +150,14 @@ stages:
         artifact: '$(ArtifactName)'
         publishLocation: 'pipeline'
 
-# Changes servers only from main. A WhatIf (plan) run may come from any branch, as it
-# changes nothing. Protect the environments with approvals and checks as well.
+# Runs only for main, WhatIf runs included: a run executes its branch's own scripts as
+# Administrator on every server, with the pipeline's secrets and certificates, so a
+# WhatIf run from another branch is not safe either (its code could ignore -WhatIf).
+# Other branches still get the tests and the configuration check. Protect main, and the
+# environments with approvals and a branch control check as well.
 - stage: Deploy
   dependsOn: DeployArtifacts
-  condition: and(succeeded(), or(eq(variables['Build.SourceBranch'], 'refs/heads/main'), eq('${{ parameters.whatIf }}', 'true')))
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
   variables:
     - group: ServiceAccounts${{ parameters.environment }}${{ parameters.serverGroup }}
     - group: AbsentCertificate

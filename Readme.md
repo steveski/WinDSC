@@ -143,7 +143,7 @@ Dynamically manages discrete AppPools.
 - `"AdvancedSettings"` (Object/Dictionary) - Dynamic generic property ingestion. Example keys:
   - `"StartMode": "AlwaysRunning"`
   - `"ProcessModel.idleTimeout": "00:00:00"`
-  - IIS Collections can be defined explicitly as JSON arrays natively:
+  - IIS Collections can be defined explicitly as JSON arrays natively. They cannot be compared with the server, so they are rewritten and reported as a change on every run (validation warns):
     ```json
     "recycling.periodicRestart.schedule": [
         { "value": "02:00:00" },
@@ -179,4 +179,4 @@ Manages Server Websites, their physical boundaries, traffic bindings, trace-logg
     "system.webServer/security/authentication/windowsAuthentication.enabled": false
     ```
 - `"WebApps"` (Array of Objects) - Nested IIS Applications provisioned underneath the parent hierarchy.
-  - Takes identical generic configurations to Websites (e.g. `"Name"`, `"ContentPath"`, `"AppPool"`, `"Bindings"`, `"AdvancedSettings"` arrays are natively evaluated and mapped down dynamically to `"SiteName/WebAppName"` paths).
+  - Takes `"Name"`, `"ContentPath"`, `"AppPool"`, `"AdvancedSettings"`, `"MachineKeys"` and `"VirtualDirectories"`, applied to the `"SiteName/WebAppName"` path. Applications use their site's bindings: `"Bindings"` on an application is ignored, and validation warns.

@@ -50,7 +50,10 @@ foreach ($feature in $enabled) {
         $state = Get-WindowsFeature -Name $feature -ErrorAction Stop
         if (-not $state) {
             Add-WinDSCFailure -Result $result -Message "Feature '$feature' does not exist."
-        } elseif ($state.InstallState -ne "Installed") {
+        } elseif ("$($state.InstallState)" -eq 'InstallPending') {
+            # Installed, waiting for a restart: installing again would change nothing.
+            Set-WinDSCRestartNeeded -Result $result -Reason "Feature '$feature' is installed and waiting for a restart to finish."
+        } elseif ("$($state.InstallState)" -ne "Installed") {
             if ($PSCmdlet.ShouldProcess($feature, "Install Windows feature")) {
                 $installResult = Install-WindowsFeature -Name $feature -IncludeManagementTools -ErrorAction Stop
                 if ($installResult -and -not $installResult.Success) {
@@ -79,7 +82,9 @@ foreach ($feature in $disabled) {
         $state = Get-WindowsFeature -Name $feature -ErrorAction Stop
         if (-not $state) {
             Add-WinDSCFailure -Result $result -Message "Feature '$feature' does not exist."
-        } elseif ($state.InstallState -eq "Installed") {
+        } elseif ("$($state.InstallState)" -eq 'UninstallPending') {
+            Set-WinDSCRestartNeeded -Result $result -Reason "Feature '$feature' is uninstalled and waiting for a restart to finish."
+        } elseif ("$($state.InstallState)" -in @('Installed', 'InstallPending')) {
             # -Remove deletes the feature's files from the side-by-side store, so installing
             # it again needs installation media: only when asked for (review V12).
             $removeFiles = $Config.RemoveFeatureFiles -eq $true
