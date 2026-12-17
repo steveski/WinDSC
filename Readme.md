@@ -63,7 +63,7 @@ Omit the `-AsJson` flag to generate a readable text dump, defaults included, ins
 
 ## Configuration File Schema Specification
 
-The `MachineConfiguration.json` is fundamentally a JSON Array containing configuration objects. The script will iterate through the array until it finds an object where the executing server's hostname exists inside `TargetMachineNames`.
+The `MachineConfiguration.json` is fundamentally a JSON Array containing configuration objects. The script applies, in order, every object that targets the executing server: by name in `TargetMachineNames`, by role in `TargetRoles`, or both.
 
 *Below is a comprehensive schema definition of all configurable elements available inside a configuration object.*
 
@@ -73,8 +73,11 @@ Throughout the schema, many top-level objects (e.g., AppPools, Websites, Directo
 - `"Absent"` ensures the resource is actively removed from the system. When `"Ensure": "Absent"`, only identifying properties (like `Name` or `Thumbprint`) are typically required.
 
 ### `TargetMachineNames` (Array of Strings)
-List of hostnames where this configuration block should apply.
-- e.g., `["Server01Prod", "Server02Prod"]`
+List of hostnames where this configuration block should apply. The wildcards `*` and `?` may be used.
+- e.g., `["Server01Prod", "Server02Prod"]`, or `["WEB*"]`
+
+### `TargetRoles` (Array of Strings)
+The block applies to servers with at least one of these roles. A server's roles come from `-Roles`, or from its `WINDSC_ROLES` environment variable (e.g. `Web,Api`). A block needs `TargetMachineNames`, `TargetRoles` or both; with both, a server must match both.
 
 ### `TimeZone` (String)
 Sets the Windows OS Time Zone.

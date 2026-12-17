@@ -388,9 +388,24 @@ function Test-WinDSCBlockRule {
         [System.Collections.Generic.List[object]]$Issues
     )
 
+    # Targeting (review I10): by name, with wildcards, and/or by role.
     $names = @($Block.TargetMachineNames | Where-Object { $_ -is [string] })
     $names | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object {
         $Issues.Add((New-WinDSCIssue -Severity Warning -Path "$Path.TargetMachineNames" -Message "'$($_.Name)' is listed more than once"))
+    }
+    $i = 0
+    foreach ($name in @($Block.TargetMachineNames)) {
+        if ($name -is [string] -and $name -match '[\[\]]') {
+            $Issues.Add((New-WinDSCIssue -Severity Error -Path "$Path.TargetMachineNames[$i]" -Message "'$name' contains [ or ]; computer names cannot, and the only wildcards are * and ?"))
+        }
+        $i++
+    }
+    $roles = @($Block.TargetRoles | Where-Object { $_ -is [string] })
+    $roles | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object {
+        $Issues.Add((New-WinDSCIssue -Severity Warning -Path "$Path.TargetRoles" -Message "'$($_.Name)' is listed more than once"))
+    }
+    if ($null -eq $Block.PSObject.Properties['TargetMachineNames'] -and $null -eq $Block.PSObject.Properties['TargetRoles']) {
+        $Issues.Add((New-WinDSCIssue -Severity Error -Path $Path -Message "needs TargetMachineNames, TargetRoles or both; without them it applies to no server"))
     }
 
     # Server-wide settings must be configuration paths.
@@ -703,14 +718,20 @@ function Test-WinDSCMachineRule {
     Path of MachineConfiguration.schema.json.
 .PARAMETER MachineName
     Check only the blocks for this machine (what a run on it would apply). Without it,
-    every block is checked, and the rules across blocks are checked for every machine.
+    every block is checked. The rules across blocks are then checked for each name or
+    pattern in TargetMachineNames, without roles and with each single role: blocks whose
+    patterns differ (WEB* and *01) and servers with several roles are only checked with
+    -MachineName and -Roles.
+.PARAMETER Roles
+    With -MachineName: the roles of that machine, for blocks with TargetRoles.
 #>
 function Test-WinDSCConfiguration {
     [CmdletBinding()]
     param (
         [AllowNull()] [object]$Configuration,
         [Parameter(Mandatory = $true)] [string]$SchemaPath,
-        [string]$MachineName
+        [string]$MachineName,
+        [string[]]$Roles
     )
 
     $issues = New-Object System.Collections.Generic.List[object]
@@ -733,7 +754,7 @@ function Test-WinDSCConfiguration {
 
     $selected = @()
     for ($i = 0; $i -lt $blocks.Count; $i++) {
-        if (-not $MachineName -or (@($blocks[$i].TargetMachineNames) -contains $MachineName)) {
+        if (-not $MachineName -or (Test-WinDSCBlockTarget -Block $blocks[$i] -MachineName $MachineName -Roles $Roles)) {
             $selected += [pscustomobject]@{ Index = $i; Block = $blocks[$i] }
         }
     }
@@ -745,13 +766,26 @@ function Test-WinDSCConfiguration {
         }
     }
 
-    $machines = if ($MachineName) {
-        @($MachineName)
+    # The servers to check the rules across blocks for. Without -MachineName the real
+    # servers are not known: each name or pattern stands for one, without roles and with
+    # each role in turn.
+    $objects = @($selected | Where-Object { (Get-WinDSCJsonType $_.Block) -eq 'object' })
+    $probes = if ($MachineName) {
+        @([pscustomobject]@{ Name = $MachineName; Roles = @($Roles) })
     } else {
-        @($selected | ForEach-Object { @($_.Block.TargetMachineNames) } | Where-Object { $_ -is [string] } | Sort-Object -Unique)
+        $names = @($objects | ForEach-Object { @($_.Block.TargetMachineNames) } | Where-Object { $_ -is [string] -and $_ } | Sort-Object -Unique)
+        if ($names.Count -eq 0) { $names = @('(any server)') }
+        $roleSets = New-Object System.Collections.Generic.List[object]
+        $roleSets.Add([string[]]@())
+        foreach ($role in @($objects | ForEach-Object { @($_.Block.TargetRoles) } | Where-Object { $_ -is [string] -and $_ } | Sort-Object -Unique)) {
+            $roleSets.Add([string[]]@($role))
+        }
+        foreach ($name in $names) {
+            foreach ($roleSet in $roleSets) { [pscustomobject]@{ Name = $name; Roles = $roleSet } }
+        }
     }
-    foreach ($machine in $machines) {
-        $machineBlocks = @($selected | Where-Object { (Get-WinDSCJsonType $_.Block) -eq 'object' -and @($_.Block.TargetMachineNames) -contains $machine })
+    foreach ($probe in @($probes)) {
+        $machineBlocks = @($objects | Where-Object { Test-WinDSCBlockTarget -Block $_.Block -MachineName $probe.Name -Roles $probe.Roles })
         Test-WinDSCMachineRule -Blocks $machineBlocks -Issues $issues
     }
 
@@ -777,7 +811,8 @@ function Test-WinDSCCertificateFileList {
         [AllowEmptyCollection()]
         [AllowNull()]
         [string[]]$FileName,
-        [string]$MachineName
+        [string]$MachineName,
+        [string[]]$Roles
     )
 
     $available = @($FileName | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
@@ -785,7 +820,7 @@ function Test-WinDSCCertificateFileList {
     for ($i = 0; $i -lt $blocks.Count; $i++) {
         $block = $blocks[$i]
         if ((Get-WinDSCJsonType $block) -ne 'object') { continue }
-        if ($MachineName -and @($block.TargetMachineNames) -notcontains $MachineName) { continue }
+        if ($MachineName -and -not (Test-WinDSCBlockTarget -Block $block -MachineName $MachineName -Roles $Roles)) { continue }
         $j = 0
         foreach ($certificate in @($block.Certificates)) {
             $path = "[$i].Certificates[$j]"

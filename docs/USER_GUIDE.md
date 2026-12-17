@@ -58,7 +58,7 @@ Despite the name, WinDSC does **not** use the PowerShell Desired State Configura
 
 | Term | Meaning |
 |---|---|
-| **Configuration block** | One object in the top-level JSON array. It applies to the servers listed in its `TargetMachineNames`. |
+| **Configuration block** | One object in the top-level JSON array. It applies to the servers named in its `TargetMachineNames` (wildcards allowed), to the servers with one of its `TargetRoles`, or, with both, to servers that match both. |
 | **Target machine** | The server on which the scripts run. It is matched by `$env:COMPUTERNAME`. |
 | **Ensure** | Per-resource switch: `Present` (default) creates or updates the resource; `Absent` removes it. |
 | **Token** | A placeholder of the form `#{Name}#` for a secret or an environment-specific value. The orchestrator replaces it in memory, from an environment variable or a SecretManagement secret called `Name`, before anything is applied. |
@@ -128,7 +128,7 @@ Apply-DesiredStateConfiguration.ps1
  ├─ Resolve #{Name}# tokens in this machine's blocks, in memory (stop if any has no value)
  ├─ Validate this machine's blocks (stop on any error; show warnings)
  ├─ Import WebAdministration
- ├─ For EACH configuration block whose TargetMachineNames contains $env:COMPUTERNAME:
+ ├─ For EACH configuration block that targets this server (name and/or role, see 6.3):
  │    0.   TimeZone                    (inline)
  │    0.5  EnabledFeatures / DisabledFeatures   → Ensure-Server-Features.ps1
  │    0.75 IISServerAdvancedSettings   → Ensure-Website.ps1 (global mode)
@@ -144,8 +144,8 @@ Apply-DesiredStateConfiguration.ps1
 
 Notes:
 
-- **Matching** compares `$env:COMPUTERNAME` (the NetBIOS name) with each entry in `TargetMachineNames`. The comparison is exact and not case-sensitive. Wildcards, FQDNs and IP addresses are not supported.
-- **Multiple matches:** every block that lists the machine is applied, in file order. You can use this deliberately, for example a "common baseline" block followed by a "role-specific" block. The same resource defined in two blocks is applied twice, and the last one wins.
+- **Matching** compares `$env:COMPUTERNAME` (the NetBIOS name) with each entry in `TargetMachineNames`, ignoring case. Entries may use the wildcards `*` and `?`. FQDNs and IP addresses are not supported. A block can also, or instead, target roles with `TargetRoles`. See [6.3](#63-targetmachinenames-and-targetroles--array-of-string).
+- **Multiple matches:** every block that targets the machine is applied, in file order. You can use this deliberately, for example a "common baseline" block followed by a "role-specific" block. The same resource defined in two blocks is applied twice, and the last one wins.
 - **No match:** the script prints a warning and exits successfully (exit code 0) without changing anything.
 - **Script location:** the helper scripts, `WinDSC.Common.ps1` and the `Certificates\` folder are found next to `Apply-DesiredStateConfiguration.ps1`, whatever the working directory is.
 - **Order.** App pools come first, so folder permissions and private-key permissions for `IIS AppPool\<pool>` work on a first build. Certificates come before sites, so an `https` binding can use a certificate imported in the same run. See [Appendix B](#appendix-b-resource-ordering-and-dependency-rules). The order is per block: a certificate imported by a later block is not there yet when an earlier block's sites run.
@@ -239,7 +239,9 @@ Each issue gives its place in the file: `[0]` is the first block, `.IISWebSites[
 | `Ensure: Absent` on a folder that must never be deleted: a drive or share root, anything in the Windows folder, Program Files, ProgramData, the Users folder, a user profile, the WinDSC scripts folder, or a folder containing one of these | Error |
 | A server-wide setting without `/`; an app pool configuration path outside `system.applicationHost/applicationPools/add` | Error |
 | The same pool, site, folder, hosts entry, binding, application, virtual directory or certificate twice in one block | Error |
-| The same resource in two blocks for the same machine (allowed: the later block wins) | Warning |
+| A block with neither `TargetMachineNames` nor `TargetRoles`; `[` or `]` in `TargetMachineNames` | Error |
+| A name or role listed twice in one block | Warning |
+| The same resource in two blocks for the same machine (allowed: the later block wins). Without `-MachineName`, the machines are not known: each name or pattern is checked, without roles and with each single role. Blocks whose patterns differ (`WEB*` and `*01`) and servers with several roles are checked only with `-MachineName` and `-Roles` | Warning |
 | A site or application using a pool that the configuration removes | Error |
 | A site or application using a pool that is not in `IISAppPools` (other than `DefaultAppPool`): it must already exist | Warning |
 | The same binding (protocol, IP address, port and host) on two sites of one machine | Error |
@@ -252,6 +254,7 @@ To check a file **without applying it**, for example after editing it or in a bu
 ```powershell
 .\Test-MachineConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.json          # every block, every machine
 .\Test-MachineConfiguration.ps1 -ConfigurationPath .\MachineConfiguration.json -MachineName WEB01
+.\Test-MachineConfiguration.ps1 -MachineName WEB01 -Roles Web,Api      # as a run on WEB01 with those roles
 .\Test-MachineConfiguration.ps1 -WarningsAsErrors                                         # stop on warnings too
 ```
 
@@ -314,7 +317,7 @@ The file is a **JSON array** of configuration blocks:
 ]
 ```
 
-Every key in a block is optional except `TargetMachineNames`. A key that is omitted means "do not manage this resource type". It does **not** mean "remove everything of this type".
+Every key in a block is optional, except that a block needs `TargetMachineNames`, `TargetRoles` or both. A key that is omitted means "do not manage this resource type". It does **not** mean "remove everything of this type".
 
 Escape backslashes in JSON strings: `"c:\\inetpub\\site1"`, `"DOMAIN\\user"`.
 
@@ -331,13 +334,38 @@ Supported on: app pools, websites, web apps, directories, NTFS permissions, shar
 
 > ⚠ `Absent` is destructive. A directory with `"Ensure": "Absent"` is deleted **recursively, with all its contents**. Drive roots, system folders and the folders that contain them are refused (see [4.4](#44-validation-before-anything-is-applied)), but any other folder is deleted. A website with `Absent` is removed from IIS, but its content folder is left on disk.
 
-### 6.3 `TargetMachineNames` — *array of string, required*
+### 6.3 `TargetMachineNames` and `TargetRoles` — *array of string*
 
-The NetBIOS computer names this block applies to.
+A block needs one of them, or both. They choose the servers the block applies to.
+
+**`TargetMachineNames`:** the NetBIOS computer names (`COMPUTERNAME`) the block applies to. Case is ignored. The wildcards `*` (any characters) and `?` (exactly one character) may be used; `[` and `]` are refused.
+
+```jsonc
+"TargetMachineNames": ["WEB01", "WEB02"]
+"TargetMachineNames": ["WEB*"]          // WEB01, WEB02, WEB-API ...
+"TargetMachineNames": ["PROD-WEB0?"]    // PROD-WEB01 to PROD-WEB09
+"TargetMachineNames": ["*"]             // every server that runs this file
+```
+
+**`TargetRoles`:** the block applies to a server that has **at least one** of these roles. Case is ignored. A server's roles come from:
+
+1. the orchestrator's `-Roles` parameter, e.g. `-Roles Web,Api`; or else
+2. the environment variable **`WINDSC_ROLES`**, a comma-separated list: the process's, or else the machine's. Set it once when the server is built, in the bootstrap step (see [10.2](#102-recommended-workflow-azure-devops)):
+
+   ```powershell
+   [Environment]::SetEnvironmentVariable('WINDSC_ROLES', 'Web,Api', 'Machine')
+   ```
+
+   WinDSC reads the machine's value directly, so the pipeline agent does not need a restart to see it. A pipeline variable called `WINDSC_ROLES` would give every server of the run the same roles.
 
 ```json
-"TargetMachineNames": ["WEB01", "WEB02"]
+{ "TargetRoles": ["Web"], "...": "..." }
+{ "TargetMachineNames": ["PROD-*"], "TargetRoles": ["Web"], "...": "..." }
 ```
+
+**With both**, a server must match a name **and** have one of the roles: the second example applies to the web servers of production only. For "either", use two blocks.
+
+The run shows the server's roles on its first line (`Running configuration for machine: WEB01 (roles: Web, Api)`), and the `-ResultPath` report lists them under `Roles`.
 
 ### 6.4 `TimeZone` — *string*
 
@@ -822,7 +850,7 @@ All secrets go in the `env:` block of the *Apply Desired State Configuration* st
 
 ### 9.5 Running
 
-Queue the pipeline manually (`trigger: none`), choose `environment` and `serverGroup`, and approve any checks defined on the environment. Each VM in the environment runs the deployment and applies the configuration block whose `TargetMachineNames` matches its own name.
+Queue the pipeline manually (`trigger: none`), choose `environment` and `serverGroup`, and approve any checks defined on the environment. Each VM in the environment runs the deployment and applies the configuration blocks that target it, by name or by role.
 
 For a configuration change, consider queuing a run with **whatIf** ticked first, reviewing each server's summary, then queuing the real run.
 
@@ -861,9 +889,10 @@ WinDSC is the **post-build configuration** layer. It assumes something else has 
 1. **Build** the server from your standard Windows Server image.
 2. **Bootstrap** it with your existing tooling (an unattend file, SCCM task sequence, vSphere customization spec, or a script):
    - set the computer name and join the domain;
-   - run the ADO *Environment VM registration* script unattended, with a PAT that is scoped to agent registration and kept in your provisioning tool's secret store, adding tags such as `web` or `prod`.
-3. **Declare** the server: add its name to `TargetMachineNames` in the right configuration block, and commit through a pull request.
-4. **Configure:** queue the pipeline for that environment/server group. Because each server picks its own block, adding a server to an existing block is a one-line change.
+   - run the ADO *Environment VM registration* script unattended, with a PAT that is scoped to agent registration and kept in your provisioning tool's secret store, adding tags such as `web` or `prod`;
+   - if the configuration uses roles, set the server's roles: `[Environment]::SetEnvironmentVariable('WINDSC_ROLES', 'Web', 'Machine')`.
+3. **Declare** the server, unless a pattern or role already covers it: add its name to `TargetMachineNames` in the right configuration block, and commit through a pull request.
+4. **Configure:** queue the pipeline for that environment/server group. Each server picks its own blocks. With a naming convention (`WEB*`) or roles, a new server needs no change to the configuration at all.
 5. **Re-run** the pipeline whenever the configuration changes, and on a schedule if you want drift corrected regularly (add a `schedules:` trigger).
 
 ### 10.3 Alternative: without Azure DevOps
@@ -889,7 +918,7 @@ finally {
 ### 10.4 Organising configuration
 
 - **One file per environment** (`Config\Dev.json`, `Config\Prod.json`), passed with `-ConfigurationPath`. Update the pipeline's copy step to include the `Config` folder.
-- **One block per server role** inside each file (web front-end, API, batch), with the servers of that role in `TargetMachineNames`.
+- **One block per server role** inside each file (web front-end, API, batch): with `TargetRoles`, or with a naming pattern in `TargetMachineNames` (`WEB*`), so new servers need no change to the file. A baseline block for every server can use `"TargetMachineNames": ["*"]`.
 - **Use tokens** for anything that differs by environment or is secret.
 - **Review changes** through pull requests. An `Absent` entry, a `DisabledFeatures` entry or a directory removal can be destructive.
 - **Check every configuration file in the build:** the pipeline checks `MachineConfiguration.json`. With one file per environment, add a `Test-MachineConfiguration.ps1` call for each, or loop over `Config\*.json`.
@@ -976,7 +1005,7 @@ Use `-Verbose` for per-resource detail. To find out what happened, start with th
 
 - `WARNING:` lines. Each failure is shown as a warning when it happens, and again in the summary.
 - `token(s) … have no value, so nothing was applied`. Set the listed environment variables or secrets.
-- `No configuration found for machine`. The server name is not in any `TargetMachineNames`.
+- `No configuration found for machine`. The server name matches no `TargetMachineNames`, or the server has none of the `TargetRoles` (the line names its roles; check `WINDSC_ROLES`).
 
 ### 12.2 Common problems
 
@@ -1010,8 +1039,9 @@ The repository includes automated tests for the **scripts**, not for your config
 |---|---|
 | `WinDSC.Validation.Tests.ps1` | The schema and the validation rules: types, required and allowed values, unknown properties, protected folders, duplicates, bindings and pool references. The sample configuration has no issues. |
 | `ScriptAnalyzer.Tests.ps1` | Every script parses. The product scripts pass PSScriptAnalyzer with `PSScriptAnalyzerSettings.psd1`. The sample JSON is valid. |
-| `Apply-DesiredStateConfiguration.Tests.ps1` | The orchestrator end to end, on folders under the test folder: exit codes, summary, `-WhatIf`, `-ResultPath` and its `Outcome`, the log file and its hidden token values, running from another folder, tokens resolved in memory and missing tokens, validation errors and warnings, `-SkipValidation`. The order of the resources. |
+| `Apply-DesiredStateConfiguration.Tests.ps1` | The orchestrator end to end, on folders under the test folder: exit codes, summary, `-WhatIf`, `-ResultPath` and its `Outcome`, blocks targeted by pattern and by role (`-Roles` and `WINDSC_ROLES`), the log file and its hidden token values, running from another folder, tokens resolved in memory and missing tokens, validation errors and warnings, `-SkipValidation`. The order of the resources. |
 | `WinDSC.Common.Tests.ps1` (restarts, root web.config) | The restart policy with the restart mocked (report, `-AllowReboot`, `-WhatIf`, pipeline variable), pending-restart detection, and writing settings to a copy of a root `web.config`. |
+| `WinDSC.Common.Tests.ps1` (targeting) | Names with wildcards, roles, both, `[`/`]` not treated as wildcards, role lists and `WINDSC_ROLES`. |
 | `WinDSC.Common.Tests.ps1` | Secret lookup (environment, SecretManagement), in-memory token resolution, hiding of password and key values. The run log: folder permissions, old logs deleted, token values hidden, the event ID for each outcome and the event source created when missing (the event log is mocked). |
 | `Convert-Tokens.Tests.ps1` | Token replacement, `-Values` priority, `-FailOnMissing`, JSON escaping, UTF-8 without BOM. |
 | `Ensure-Hosts.Tests.ps1` | Add, update, remove, idempotency and `-WhatIf`, run against a copy of a hosts file. |
@@ -1047,6 +1077,8 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 - NTFS rules for accounts not in the configuration are removed only with `RemoveUnlistedPermissions`, and a listed account keeps rights beyond those listed. Bindings are removed only with `RemoveUnlistedBindings`.
 - The scheduled drift check covers one environment, the defaults. Whether a rolling deployment stops after a failed server is not documented by Azure DevOps.
 - Names of app pools, sites, applications and virtual directories cannot contain `[` or `]`; validation refuses them.
+- A server's roles are set on the server (`WINDSC_ROLES`) or per run (`-Roles`). Azure DevOps environment tags are not read: they only choose which servers a run deploys to, if you add `tags:` to the pipeline's `environment`.
+- Without `-MachineName`, the configuration check cannot know which servers a pattern or role covers. It checks for conflicts between blocks with the same name, pattern or role, not between different patterns or for servers with several roles.
 - Restarts are handled for Windows features only. The pipeline's restart happens after a fixed delay. It does not wait for the server to come back, so later steps or stages that need the server must wait for it themselves.
 - `-WhatIf` cannot show the individual settings of a resource that does not exist yet.
 - Every token value of 4 or more characters is shown as `***` in the log file, the event and the report, wherever it appears, including where it is not secret (a folder path from a token, for example).

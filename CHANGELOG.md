@@ -25,6 +25,7 @@ The changes from the code review, December 2026 (commits `d3b5fa2` to the presen
 - **Ignored properties are reported.** `EventId` and `Level` on event sources, `Type` and `AdministrativeShare` on shares, and `Bindings` on applications now produce validation warnings. Remove them.
 - **Some names and paths are refused.** IIS names containing `[` or `]`, relative folder paths, and deleting drive roots, system folders or the WinDSC folder are refused.
 - **Every run leaves a log file and an event on the server.** The orchestrator writes a transcript to `C:\ProgramData\WinDSC\Logs` (deleted after 30 days) and a summary event to the Application log, source `WinDSC`, which it creates on the first run. Turn them off with `-NoTranscript` and `-NoEventLog`.
+- **A block may target roles instead of names** (`TargetRoles`), so `TargetMachineNames` is no longer required; a block needs one of them. `TargetMachineNames` entries with `*` or `?` are now wildcards, and `[` or `]` are refused.
 - **The `-ResultPath` report** is written also when nothing was applied, has new fields `Outcome`, `Message` and `TranscriptPath`, and shows the values of `#{Name}#` tokens as `***`.
 
 ### Added
@@ -53,6 +54,11 @@ The changes from the code review, December 2026 (commits `d3b5fa2` to the presen
   - a summary event: 1000 applied, 1001 drift found by a WhatIf run, 1002 a resource failed, 1003 nothing applied, 1004 no configuration for the server;
   - in the pipeline, each server's report in the run's artifact `WinDSC reports`.
 - An unexpected error now ends the run with its report, event and log, and exit code 1.
+- Machine targeting (I10):
+  - wildcards in `TargetMachineNames` (`WEB*`, `WEB0?`);
+  - `TargetRoles`, with the server's roles from `-Roles` or the `WINDSC_ROLES` environment variable;
+  - `Test-MachineConfiguration.ps1 -Roles`;
+  - the run's roles shown and in the report (`Roles`).
 - The hosts file is backed up to `hosts.windsc.bak`, and a root `web.config` to `web.config.windsc.bak`, before they are changed.
 - Server-wide settings are also written to the 32-bit root `web.config` (B22).
 

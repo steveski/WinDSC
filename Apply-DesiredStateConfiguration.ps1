@@ -3,9 +3,10 @@
     Applies IIS Desired State Configuration based on a JSON configuration file.
 
 .DESCRIPTION
-    This script reads a JSON configuration file, identifies the configuration block
-    targeted for the current machine, and applies the settings for Directories,
-    AppPools, and Websites using helper scripts.
+    This script reads a JSON configuration file, identifies the configuration blocks
+    that target this server, and applies them using the helper scripts. A block targets
+    the server by name (TargetMachineNames, wildcards * and ? allowed), by role
+    (TargetRoles, matched against -Roles), or both.
 
     #{Name}# tokens in the configuration blocks for this machine are replaced in memory,
     after the JSON is read: from an environment variable called Name, or else from the
@@ -19,6 +20,12 @@
 
 .PARAMETER ConfigurationPath
     Path to the JSON configuration file. Defaults to '.\MachineConfiguration.json'.
+
+.PARAMETER Roles
+    The roles of this server, for blocks with TargetRoles, e.g. -Roles Web,Api.
+    Default: the WINDSC_ROLES environment variable (comma-separated), of the process or
+    else of the machine. Set it once when the server is built:
+    [Environment]::SetEnvironmentVariable('WINDSC_ROLES', 'Web,Api', 'Machine')
 
 .PARAMETER SvcAccount
     Deprecated: give each app pool its own IdentityName and PasswordKey instead.
@@ -107,6 +114,9 @@ param (
     [string]$ConfigurationPath = ".\MachineConfiguration.json",
 
     [Parameter(Mandatory = $false)]
+    [string[]]$Roles,
+
+    [Parameter(Mandatory = $false)]
     [string]$SvcAccount,
 
     [Parameter(Mandatory = $false)]
@@ -140,10 +150,11 @@ param (
 )
 
 function Show-Usage {
-    Write-Host "Usage: .\Apply-DesiredStateConfiguration.ps1 [-ConfigurationPath <path>] [-ResultPath <file>] [-CertificateFolder <folder>] [-AllowReboot [-RebootDelaySeconds <s>]] [-LogFolder <folder>] [-NoTranscript] [-NoEventLog] [-WhatIf] [-SkipValidation] [-Help]"
+    Write-Host "Usage: .\Apply-DesiredStateConfiguration.ps1 [-ConfigurationPath <path>] [-Roles <role,...>] [-ResultPath <file>] [-CertificateFolder <folder>] [-AllowReboot [-RebootDelaySeconds <s>]] [-LogFolder <folder>] [-NoTranscript] [-NoEventLog] [-WhatIf] [-SkipValidation] [-Help]"
     Write-Host ""
     Write-Host "Parameters:"
     Write-Host "  -ConfigurationPath  Path to the JSON configuration file. Default: .\MachineConfiguration.json"
+    Write-Host "  -Roles              This server's roles, for blocks with TargetRoles. Default: WINDSC_ROLES."
     Write-Host "  -SvcAccount         Deprecated: use IdentityName and PasswordKey on each app pool."
     Write-Host "  -ResultPath         Also write the results to this JSON file."
     Write-Host "  -CertificateFolder  Folder with the PFX files. Default: Certificates next to this script."
@@ -188,6 +199,8 @@ $ErrorActionPreference = "Stop"
 $WinDSCRunResults = New-Object System.Collections.Generic.List[object]
 $runStarted = Get-Date
 $currentMachine = $env:COMPUTERNAME
+# This server's roles, for blocks with TargetRoles (review I10).
+$Roles = if ($PSBoundParameters.ContainsKey('Roles')) { @(ConvertTo-WinDSCRoleList -Value $Roles) } else { @(Get-WinDSCServerRole) }
 $matchFound = $false
 $pendingRestart = @()
 # Values of the #{Name}# tokens used, hidden from the log, the event and the report.
@@ -220,6 +233,7 @@ function Save-WinDSCRunRecord {
         try {
             $report = [pscustomobject]@{
                 Machine           = $currentMachine
+                Roles             = @($Roles)
                 ConfigurationPath = $ConfigurationPath
                 Started           = $runStarted.ToString('o')
                 Finished          = (Get-Date).ToString('o')
@@ -320,14 +334,15 @@ function Invoke-WinDSCStep {
     }
 }
 
-Write-Host "Running configuration for machine: $currentMachine" -ForegroundColor Cyan
+$roleText = if ($Roles.Count) { " (roles: $($Roles -join ', '))" } else { '' }
+Write-Host "Running configuration for machine: $currentMachine$roleText" -ForegroundColor Cyan
 
 # Replace #{Name}# tokens, in memory, in the blocks for this machine only: tokens in
 # other machines' blocks may have no value here, and are not needed. Every token must
 # have a value before anything is applied.
 $missingTokens = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($configBlock in @($configData)) {
-    if ($configBlock.TargetMachineNames -contains $currentMachine) {
+    if (Test-WinDSCBlockTarget -Block $configBlock -MachineName $currentMachine -Roles $Roles) {
         [void](Resolve-WinDSCToken -Value $configBlock -Missing $missingTokens -Resolved $tokenValues)
     }
 }
@@ -342,7 +357,7 @@ if ($SkipValidation) {
     Write-Warning "-SkipValidation: the configuration is applied without being validated."
 } else {
     $schemaPath = Join-Path $PSScriptRoot 'MachineConfiguration.schema.json'
-    $issues = @(Test-WinDSCConfiguration -Configuration $configData -SchemaPath $schemaPath -MachineName $currentMachine | Sort-Object -Property Path)
+    $issues = @(Test-WinDSCConfiguration -Configuration $configData -SchemaPath $schemaPath -MachineName $currentMachine -Roles $Roles | Sort-Object -Property Path)
     foreach ($issue in $issues | Where-Object { $_.Severity -eq 'Warning' }) {
         Write-Warning ("Configuration {0}: {1}" -f $issue.Path, $issue.Message)
     }
@@ -374,7 +389,7 @@ if (-not (Get-Module -Name WebAdministration -ListAvailable)) {
 }
 
 foreach ($configBlock in $configData) {
-    if ($configBlock.TargetMachineNames -contains $currentMachine) {
+    if (Test-WinDSCBlockTarget -Block $configBlock -MachineName $currentMachine -Roles $Roles) {
         $matchFound = $true
         Write-Host "Found configuration for $currentMachine" -ForegroundColor Green
 
@@ -499,7 +514,7 @@ Save-WinDSCRunRecord -Outcome $outcome
 [void](Invoke-WinDSCRestartPolicy -Results $results -AllowReboot:$AllowReboot -DelaySeconds $RebootDelaySeconds)
 
 if (-not $matchFound) {
-    Write-Warning "No configuration found for machine: $currentMachine in $ConfigurationPath"
+    Write-Warning "No configuration found for machine: $currentMachine$roleText in $ConfigurationPath"
 } elseif ($failedCount -gt 0) {
     Write-Host "Configuration finished with $failedCount failed resource(s)." -ForegroundColor Red
     Exit-WinDSCRun -ExitCode 1 -Outcome $outcome

@@ -20,12 +20,17 @@
 
     "block": {
       "type": "object",
-      "required": ["TargetMachineNames"],
       "additionalProperties": false,
       "patternProperties": { "^[_$]": {} },
       "properties": {
         "TargetMachineNames": {
-          "description": "The NetBIOS computer names (COMPUTERNAME) this block applies to. Not case-sensitive. Tokens are not supported here.",
+          "description": "The NetBIOS computer names (COMPUTERNAME) this block applies to. Not case-sensitive. The wildcards * (any characters) and ? (one character) may be used: WEB* matches WEB01 and WEB-API. Tokens are not supported here. A block needs TargetMachineNames, TargetRoles or both; with both, a server must match a name and have a role.",
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "TargetRoles": {
+          "description": "The roles this block applies to: a server with at least one of them. A server's roles come from the -Roles parameter, or from its WINDSC_ROLES environment variable (comma-separated, e.g. Web,Api). Not case-sensitive.",
           "type": "array",
           "minItems": 1,
           "items": { "type": "string", "minLength": 1 }

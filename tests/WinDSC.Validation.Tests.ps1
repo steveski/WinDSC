@@ -43,8 +43,8 @@ Describe 'Test-WinDSCConfiguration' {
 
     Context 'structure (schema)' {
 
-        It 'requires TargetMachineNames' {
-            Get-ErrorText (Get-Issue -Json '[{ "TimeZone": "UTC" }]') | Should -Match "\[0\]: is missing the required property 'TargetMachineNames'"
+        It 'requires TargetMachineNames or TargetRoles (review I10)' {
+            Get-ErrorText (Get-Issue -Json '[{ "TimeZone": "UTC" }]') | Should -Match "\[0\]: needs TargetMachineNames, TargetRoles or both"
         }
 
         It 'reports a wrong type with its path' {
@@ -377,6 +377,43 @@ Describe 'Test-WinDSCConfiguration' {
                 Should -BeNullOrEmpty
         }
 
+        It 'treats a pattern and the names it matches as the same machine (review I10)' {
+            $issues = Get-Issue -Json '[
+                { "TargetMachineNames": ["WEB*"], "IISAppPools": [ { "Name": "P" } ] },
+                { "TargetMachineNames": ["WEB01"], "IISAppPools": [ { "Name": "P" } ] },
+                { "TargetMachineNames": ["APP01"], "IISAppPools": [ { "Name": "Q" } ] },
+                { "TargetMachineNames": ["APP*"], "IISAppPools": [ { "Name": "Q" } ] } ]'
+            $warnings = Get-WarningText $issues
+            $warnings | Should -Match "App pool 'P' is defined in blocks \[0\], \[1\]"
+            $warnings | Should -Match "App pool 'Q' is defined in blocks \[2\], \[3\]"
+        }
+
+        It 'checks blocks for the same role together, and blocks for different roles apart (review I10)' {
+            $issues = Get-Issue -Json '[
+                { "TargetRoles": ["Web"], "IISAppPools": [ { "Name": "P" } ] },
+                { "TargetMachineNames": ["*"], "TargetRoles": ["web"], "IISAppPools": [ { "Name": "P" } ] },
+                { "TargetRoles": ["Batch"], "IISAppPools": [ { "Name": "R" } ] },
+                { "TargetRoles": ["Api"], "IISAppPools": [ { "Name": "R" } ] } ]'
+            Get-ErrorText $issues | Should -BeNullOrEmpty
+            $warnings = Get-WarningText $issues
+            $warnings | Should -Match "App pool 'P' is defined in blocks \[0\], \[1\]"
+            $warnings | Should -Not -Match "'R'"
+        }
+
+        It 'refuses [ and ] in names, and warns about repeated roles (review I10)' {
+            $issues = Get-Issue -Json '[ { "TargetMachineNames": ["WEB0[1-3]"], "TargetRoles": ["Web", "Web"] } ]'
+            Get-ErrorText $issues | Should -Match "\[0\].TargetMachineNames\[0\]: 'WEB0\[1-3\]' contains \[ or \]"
+            Get-WarningText $issues | Should -Match "\[0\].TargetRoles: 'Web' is listed more than once"
+        }
+
+        It 'with -MachineName and -Roles checks the blocks for that machine and its roles (review I10)' {
+            $json = '[ { "TargetMachineNames": ["WEB*"] },
+                       { "TargetRoles": ["Api"], "Hosts": [ { "HostName": "a", "IpAddress": "bad" } ] } ]' | ConvertFrom-Json
+            @(Test-WinDSCConfiguration -Configuration $json -SchemaPath $schemaPath -MachineName 'WEB01' -Roles 'Web') | Should -BeNullOrEmpty
+            Get-ErrorText @(Test-WinDSCConfiguration -Configuration $json -SchemaPath $schemaPath -MachineName 'WEB01' -Roles 'Web,Api') |
+                Should -Match "\[1\].Hosts\[0\].IpAddress"
+        }
+
         It 'with -MachineName checks only that machine''s blocks' {
             $json = '[ { "TargetMachineNames": ["WEB01"] }, { "TargetMachineNames": ["WEB02"], "Hosts": [ { "HostName": "a", "IpAddress": "bad" } ] } ]'
             Get-Issue -Json $json -MachineName 'WEB01' | Should -BeNullOrEmpty
@@ -412,6 +449,12 @@ Describe 'Test-WinDSCCertificateFileList (review V6)' {
 
     It 'checks only one machine with -MachineName' {
         Test-WinDSCCertificateFileList -Configuration $config -FileName @('a.pfx') -MachineName 'WEB01' | Should -BeNullOrEmpty
+    }
+
+    It 'checks the blocks for a machine''s roles with -Roles (review I10)' {
+        $byRole = '[ { "TargetRoles": ["Web"], "Certificates": [ { "SecureFile": "w.pfx", "PasswordKey": "W", "ManageForAccount": "Computer" } ] } ]' | ConvertFrom-Json
+        @(Test-WinDSCCertificateFileList -Configuration $byRole -FileName @() -MachineName 'WEB01').Count | Should -Be 0
+        @(Test-WinDSCCertificateFileList -Configuration $byRole -FileName @() -MachineName 'WEB01' -Roles 'Web').Count | Should -Be 1
     }
 }
 

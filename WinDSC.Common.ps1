@@ -922,3 +922,78 @@ function Write-WinDSCRunEvent {
         return $false
     }
 }
+
+# --- Targeting (review I10) ---------------------------------------------------------
+
+# The roles of this server: the WINDSC_ROLES environment variable of the process, or
+# else the machine's (set once when the server is built; read directly, so an agent
+# service started before it was set still sees it). A comma- or semicolon-separated
+# list, e.g. "Web, Api". Returns the roles, trimmed, without duplicates.
+function Get-WinDSCServerRole {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param ()
+
+    $value = $env:WINDSC_ROLES
+    if ([string]::IsNullOrWhiteSpace($value)) {
+        $value = [Environment]::GetEnvironmentVariable('WINDSC_ROLES', 'Machine')
+    }
+    ConvertTo-WinDSCRoleList -Value $value
+}
+
+# Splits role lists ("Web, Api", or several strings) into single roles, trimmed, without
+# empty entries or duplicates (ignoring case).
+function ConvertTo-WinDSCRoleList {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param (
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [string[]]$Value
+    )
+
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in @($Value)) {
+        foreach ($role in ("$item" -split '[,;]')) {
+            $role = $role.Trim()
+            if ($role -and $seen.Add($role)) { $role }
+        }
+    }
+}
+
+# Whether a configuration block applies to a server:
+#   - TargetMachineNames, if the block has it: one entry matches the computer name.
+#     Entries may use the wildcards * (any characters) and ? (one character); case is
+#     ignored. "WEB*" matches WEB01 and WEB-API; "WEB0?" matches WEB01 to WEB09.
+#   - TargetRoles, if the block has it: the server has at least one of the roles.
+# With both, both must match. A block with neither applies to no server.
+function Test-WinDSCBlockTarget {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [AllowNull()]
+        [object]$Block,
+
+        [Parameter(Mandatory = $true)]
+        [string]$MachineName,
+
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [string[]]$Roles
+    )
+
+    if ($null -eq $Block -or $Block -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+    $names = @($Block.TargetMachineNames | Where-Object { $_ -is [string] -and $_ })
+    $targetRoles = @($Block.TargetRoles | Where-Object { $_ -is [string] -and $_ })
+    if ($names.Count -eq 0 -and $targetRoles.Count -eq 0) { return $false }
+
+    if ($names.Count -gt 0) {
+        # [ and ] are not wildcards here: validation refuses them, and a name cannot hold them.
+        if (-not @($names | Where-Object { $_ -notmatch '[\[\]]' -and $MachineName -like $_ })) { return $false }
+    }
+    if ($targetRoles.Count -gt 0) {
+        $serverRoles = @(ConvertTo-WinDSCRoleList -Value $Roles)
+        if (-not @($targetRoles | Where-Object { $serverRoles -contains $_.Trim() })) { return $false }
+    }
+    $true
+}

@@ -16,7 +16,11 @@
 
 .PARAMETER MachineName
     Check only the blocks for this machine, as a run on that machine would. Without it,
-    every block is checked, for every machine named in it.
+    every block is checked. The checks across blocks are then made for each name or
+    pattern in TargetMachineNames, without roles and with each single role.
+
+.PARAMETER Roles
+    With -MachineName: that machine's roles, for blocks with TargetRoles.
 
 .PARAMETER CertificateFile
     The certificate files the deployment provides, e.g. the pipeline's certificateFiles
@@ -32,12 +36,18 @@
 
 .EXAMPLE
     .\Test-MachineConfiguration.ps1 -ConfigurationPath .\Config\Prod.json
+
+.EXAMPLE
+    .\Test-MachineConfiguration.ps1 -MachineName WEB01 -Roles Web,Api
+    Checks what a run on WEB01, with the roles Web and Api, would apply.
 #>
 [CmdletBinding()]
 param (
     [string]$ConfigurationPath = '.\MachineConfiguration.json',
 
     [string]$MachineName,
+
+    [string[]]$Roles,
 
     [string[]]$CertificateFile,
 
@@ -59,9 +69,9 @@ try {
     exit 1
 }
 
-$issues = @(Test-WinDSCConfiguration -Configuration $configData -SchemaPath (Join-Path $PSScriptRoot 'MachineConfiguration.schema.json') -MachineName $MachineName)
+$issues = @(Test-WinDSCConfiguration -Configuration $configData -SchemaPath (Join-Path $PSScriptRoot 'MachineConfiguration.schema.json') -MachineName $MachineName -Roles $Roles)
 if ($PSBoundParameters.ContainsKey('CertificateFile')) {
-    $issues += @(Test-WinDSCCertificateFileList -Configuration $configData -FileName $CertificateFile -MachineName $MachineName)
+    $issues += @(Test-WinDSCCertificateFileList -Configuration $configData -FileName $CertificateFile -MachineName $MachineName -Roles $Roles)
 }
 $issues = @($issues | Sort-Object -Property Path)
 $errors = @($issues | Where-Object { $_.Severity -eq 'Error' })
@@ -73,6 +83,7 @@ foreach ($issue in $issues) {
 }
 
 $scope = if ($MachineName) { "for $MachineName" } else { 'for all machines' }
+if ($MachineName -and $Roles) { $scope += " (roles: $(@(ConvertTo-WinDSCRoleList -Value $Roles) -join ', '))" }
 Write-Host ("{0} {1}: {2} error(s), {3} warning(s)." -f $ConfigurationPath, $scope, $errors.Count, $warnings.Count)
 
 if ($errors.Count -gt 0 -or ($WarningsAsErrors -and $warnings.Count -gt 0)) {

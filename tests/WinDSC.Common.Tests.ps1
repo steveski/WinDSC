@@ -561,3 +561,68 @@ Describe 'run log helpers (review I11)' {
         }
     }
 }
+
+Describe 'targeting (review I10)' {
+
+    BeforeAll {
+        function New-TargetBlock {
+            param ([string[]]$Names, [string[]]$Roles)
+            $block = [pscustomobject]@{}
+            if ($null -ne $Names) { $block | Add-Member -NotePropertyName TargetMachineNames -NotePropertyValue $Names }
+            if ($null -ne $Roles) { $block | Add-Member -NotePropertyName TargetRoles -NotePropertyValue $Roles }
+            $block
+        }
+    }
+
+    It 'matches names exactly, ignoring case' {
+        Test-WinDSCBlockTarget -Block (New-TargetBlock -Names 'WEB01', 'WEB02') -MachineName 'web02' | Should -BeTrue
+        Test-WinDSCBlockTarget -Block (New-TargetBlock -Names 'WEB01') -MachineName 'WEB011' | Should -BeFalse
+    }
+
+    It 'matches the wildcards * and ?' {
+        Test-WinDSCBlockTarget -Block (New-TargetBlock -Names 'WEB*') -MachineName 'WEB-API' | Should -BeTrue
+        Test-WinDSCBlockTarget -Block (New-TargetBlock -Names 'WEB0?') -MachineName 'WEB07' | Should -BeTrue
+        Test-WinDSCBlockTarget -Block (New-TargetBlock -Names 'WEB0?') -MachineName 'WEB10' | Should -BeFalse
+        Test-WinDSCBlockTarget -Block (New-TargetBlock -Names '*') -MachineName 'ANY' | Should -BeTrue
+    }
+
+    It 'never treats [ and ] as wildcards' {
+        Test-WinDSCBlockTarget -Block (New-TargetBlock -Names 'WEB0[1-3]') -MachineName 'WEB02' | Should -BeFalse
+    }
+
+    It 'matches roles: the server needs one of them' {
+        $block = New-TargetBlock -Roles 'Web', 'Api'
+        Test-WinDSCBlockTarget -Block $block -MachineName 'X' -Roles 'api' | Should -BeTrue
+        Test-WinDSCBlockTarget -Block $block -MachineName 'X' -Roles 'Batch' | Should -BeFalse
+        Test-WinDSCBlockTarget -Block $block -MachineName 'X' | Should -BeFalse
+        Test-WinDSCBlockTarget -Block $block -MachineName 'X' -Roles 'Batch, Web' | Should -BeTrue
+    }
+
+    It 'with names and roles, needs both' {
+        $block = New-TargetBlock -Names 'PROD-*' -Roles 'Web'
+        Test-WinDSCBlockTarget -Block $block -MachineName 'PROD-1' -Roles 'Web' | Should -BeTrue
+        Test-WinDSCBlockTarget -Block $block -MachineName 'TEST-1' -Roles 'Web' | Should -BeFalse
+        Test-WinDSCBlockTarget -Block $block -MachineName 'PROD-1' -Roles 'Api' | Should -BeFalse
+    }
+
+    It 'applies a block with neither to no server' {
+        Test-WinDSCBlockTarget -Block (New-TargetBlock) -MachineName 'X' -Roles 'Web' | Should -BeFalse
+        Test-WinDSCBlockTarget -Block (New-TargetBlock -Names @()) -MachineName 'X' | Should -BeFalse
+        Test-WinDSCBlockTarget -Block $null -MachineName 'X' | Should -BeFalse
+    }
+
+    It 'splits role lists, trims them and drops duplicates' {
+        ConvertTo-WinDSCRoleList -Value 'Web, Api;web', ' Batch ', '' | Should -Be @('Web', 'Api', 'Batch')
+        @(ConvertTo-WinDSCRoleList -Value $null).Count | Should -Be 0
+    }
+
+    It 'reads the server roles from WINDSC_ROLES' {
+        $saved = $env:WINDSC_ROLES
+        try {
+            $env:WINDSC_ROLES = 'Web,Api'
+            Get-WinDSCServerRole | Should -Be @('Web', 'Api')
+        } finally {
+            $env:WINDSC_ROLES = $saved
+        }
+    }
+}

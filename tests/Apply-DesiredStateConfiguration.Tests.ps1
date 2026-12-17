@@ -240,6 +240,64 @@ Describe 'Apply-DesiredStateConfiguration.ps1' {
         $run.Report.Outcome | Should -Be 'NoConfiguration'
     }
 
+    Context 'targeting by pattern and role (review I10)' {
+
+        AfterEach {
+            Remove-Item Env:\WINDSC_ROLES -ErrorAction SilentlyContinue
+        }
+
+        It 'applies a block whose pattern matches this machine' {
+            $pattern = $env:COMPUTERNAME.Substring(0, 1) + '*'
+            $block = [pscustomobject]@{ TargetMachineNames = @($pattern); Directories = @([pscustomobject]@{ Path = $dirA }) }
+            $run = Invoke-Orchestrator $block
+            $run.ExitCode | Should -Be 0
+            Test-Path -LiteralPath $dirA | Should -BeTrue
+        }
+
+        It 'applies role blocks for the roles given with -Roles, and reports them' {
+            $blocks = @(
+                [pscustomobject]@{ TargetRoles = @('Web'); Directories = @([pscustomobject]@{ Path = $dirA }) },
+                [pscustomobject]@{ TargetRoles = @('Batch'); Directories = @([pscustomobject]@{ Path = $dirB }) }
+            )
+            $run = Invoke-Orchestrator $blocks -ExtraArguments @('-Roles', 'Web,Api')
+            $run.ExitCode | Should -Be 0
+            Test-Path -LiteralPath $dirA | Should -BeTrue
+            Test-Path -LiteralPath $dirB | Should -BeFalse
+            $run.Report.Roles | Should -Be @('Web', 'Api')
+            $run.Output | Should -Match 'roles: Web, Api'
+        }
+
+        It 'reads the roles from WINDSC_ROLES' {
+            $env:WINDSC_ROLES = 'Batch'   # inherited by the child process
+            $blocks = @(
+                [pscustomobject]@{ TargetRoles = @('Web'); Directories = @([pscustomobject]@{ Path = $dirA }) },
+                [pscustomobject]@{ TargetRoles = @('Batch'); Directories = @([pscustomobject]@{ Path = $dirB }) }
+            )
+            $run = Invoke-Orchestrator $blocks
+            Test-Path -LiteralPath $dirA | Should -BeFalse
+            Test-Path -LiteralPath $dirB | Should -BeTrue
+        }
+
+        It 'validates the role blocks before applying them' {
+            $blocks = @(
+                [pscustomobject]@{ TargetRoles = @('Web'); Directories = @([pscustomobject]@{ Path = $dirA }) },
+                [pscustomobject]@{ TargetRoles = @('Web'); Directories = @([pscustomobject]@{ Path = $dirB; Permissions = @([pscustomobject]@{ AccountName = 'Users'; Access = 'Reed' }) }) }
+            )
+            $run = Invoke-Orchestrator $blocks -ExtraArguments @('-Roles', 'Web')
+            $run.ExitCode | Should -Be 1
+            $run.Report.Outcome | Should -Be 'NotApplied'
+            Test-Path -LiteralPath $dirA | Should -BeFalse
+        }
+
+        It 'applies nothing when the server has none of the roles' {
+            $block = [pscustomobject]@{ TargetMachineNames = @($env:COMPUTERNAME); TargetRoles = @('Web'); Directories = @([pscustomobject]@{ Path = $dirA }) }
+            $run = Invoke-Orchestrator $block -ExtraArguments @('-Roles', 'Batch')
+            $run.ExitCode | Should -Be 0
+            $run.Report.Outcome | Should -Be 'NoConfiguration'
+            Test-Path -LiteralPath $dirA | Should -BeFalse
+        }
+    }
+
     Context 'run log and report (review I11)' {
 
         AfterEach {

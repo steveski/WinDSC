@@ -154,6 +154,8 @@ Collect `RestartNeeded` from feature changes, report it, and optionally reboot (
 - Keep each environment's JSON in a `Config\` folder and choose it by parameter.
 
 ### I10. Machine targeting
+✅ **Done.** `TargetMachineNames` entries may use the wildcards `*` and `?` (not regular expressions: they are easy to get wrong, and `[`/`]` are refused). New `TargetRoles`: a server's roles come from `-Roles` or the `WINDSC_ROLES` environment variable (process, else machine). A block needs one or both; with both, both must match. One function (`Test-WinDSCBlockTarget`) decides for the orchestrator, the validation and the certificate list check. Azure DevOps environment tags are not used: the agent does not pass them to the job.
+
 Allow matching by wildcard or regex (`WEB*`), by ADO environment tag, or by a `Roles` property with a separate `Machines → Roles` map. Lists of individual names grow hard to maintain once you have more than a few servers.
 
 ### I11. Observability
@@ -183,4 +185,5 @@ Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add
 11. ~~**I6**~~ — done (with B32, B33).
 12. ~~**I9**~~ — done.
 13. ~~**Low findings, I12**~~ — done, except a LICENSE and version tags.
-14. ~~**I11**~~ — done. Next: I10 (machine targeting), then the integration tests of I8.
+14. ~~**I11**~~ — done.
+15. ~~**I10**~~ — done. Next: the integration tests of I8, which need a test server.
