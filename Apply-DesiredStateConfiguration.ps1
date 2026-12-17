@@ -50,6 +50,22 @@
 .PARAMETER RebootDelaySeconds
     Seconds between the end of the run and the restart, with -AllowReboot. Default 60.
 
+.PARAMETER LogFolder
+    Folder for the run's log (a transcript of everything the run shows), one file per
+    run, named WinDSC-<date>-<time>-<process>.log. Default: C:\ProgramData\WinDSC\Logs.
+    A new folder is created readable only by SYSTEM, Administrators and the account
+    running WinDSC. Values of #{Name}# tokens are shown as *** in it.
+
+.PARAMETER LogRetentionDays
+    Log files in -LogFolder older than this are deleted at the start of each run.
+    Default 30; 0 keeps them all.
+
+.PARAMETER NoTranscript
+    Do not write the log file.
+
+.PARAMETER NoEventLog
+    Do not write the run summary to the Application event log (source WinDSC).
+
 .PARAMETER SkipValidation
     Apply the configuration without validating it first. Only for when the validation
     reports a problem that you know is wrong; please report it.
@@ -62,6 +78,12 @@
     Displays usage information.
 
 .NOTES
+    Every run (except -Help) writes a log file to -LogFolder and a summary event to the
+    Application event log, source WinDSC: 1000 applied, 1001 a WhatIf run found
+    differences, 1002 a resource failed, 1003 nothing was applied, 1004 no configuration
+    for this server. Creating the event source needs Administrator rights; without them
+    the run warns and carries on. All of this is written under -WhatIf too.
+
     Exit code: 0 when every resource was applied (or is already in the desired state),
     1 when the configuration could not be read, a token has no value, the configuration
     is not valid, or any resource failed. A failure in one
@@ -101,6 +123,16 @@ param (
     [ValidateRange(0, 3600)]
     [int]$RebootDelaySeconds = 60,
 
+    [Parameter(Mandatory = $false)]
+    [string]$LogFolder = (Join-Path $env:ProgramData 'WinDSC\Logs'),
+
+    [ValidateRange(0, 3650)]
+    [int]$LogRetentionDays = 30,
+
+    [switch]$NoTranscript,
+
+    [switch]$NoEventLog,
+
     [switch]$SkipValidation,
 
     [switch]$Help
@@ -108,7 +140,7 @@ param (
 )
 
 function Show-Usage {
-    Write-Host "Usage: .\Apply-DesiredStateConfiguration.ps1 [-ConfigurationPath <path>] [-ResultPath <file>] [-CertificateFolder <folder>] [-AllowReboot [-RebootDelaySeconds <s>]] [-WhatIf] [-SkipValidation] [-Help]"
+    Write-Host "Usage: .\Apply-DesiredStateConfiguration.ps1 [-ConfigurationPath <path>] [-ResultPath <file>] [-CertificateFolder <folder>] [-AllowReboot [-RebootDelaySeconds <s>]] [-LogFolder <folder>] [-NoTranscript] [-NoEventLog] [-WhatIf] [-SkipValidation] [-Help]"
     Write-Host ""
     Write-Host "Parameters:"
     Write-Host "  -ConfigurationPath  Path to the JSON configuration file. Default: .\MachineConfiguration.json"
@@ -117,6 +149,10 @@ function Show-Usage {
     Write-Host "  -CertificateFolder  Folder with the PFX files. Default: Certificates next to this script."
     Write-Host "  -AllowReboot        Restart the server at the end when a change needs it."
     Write-Host "  -RebootDelaySeconds Delay before that restart. Default: 60."
+    Write-Host "  -LogFolder          Folder for the run's log. Default: C:\ProgramData\WinDSC\Logs."
+    Write-Host "  -LogRetentionDays   Delete logs older than this many days. Default: 30; 0 keeps all."
+    Write-Host "  -NoTranscript       Do not write the log file."
+    Write-Host "  -NoEventLog         Do not write the run summary to the Application event log."
     Write-Host "  -WhatIf             Show what would change, without changing anything."
     Write-Host "  -SkipValidation     Do not validate the configuration first (not recommended)."
     Write-Host "  -Help               Show this usage message."
@@ -137,6 +173,9 @@ if ($Help) {
     exit
 }
 
+. (Join-Path $PSScriptRoot 'WinDSC.Common.ps1')
+. (Join-Path $PSScriptRoot 'WinDSC.Validation.ps1')
+
 # Read the service account password from the environment so it never has to
 # appear on a command line. An explicit -SvcAccountPwd still wins, for compatibility.
 if (-not $PSBoundParameters.ContainsKey('SvcAccountPwd') -and $env:WINDSC_SVC_ACCOUNT_PWD) {
@@ -145,11 +184,109 @@ if (-not $PSBoundParameters.ContainsKey('SvcAccountPwd') -and $env:WINDSC_SVC_AC
 
 $ErrorActionPreference = "Stop"
 
+# Every Ensure script adds its results to this list (see WinDSC.Common.ps1).
+$WinDSCRunResults = New-Object System.Collections.Generic.List[object]
+$runStarted = Get-Date
+$currentMachine = $env:COMPUTERNAME
+$matchFound = $false
+$pendingRestart = @()
+# Values of the #{Name}# tokens used, hidden from the log, the event and the report.
+$tokenValues = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+$runRecorded = $false
+
+# --- Run log (review I11) ---
+$transcriptPath = $null
+if (-not $NoTranscript) {
+    $transcriptPath = Start-WinDSCTranscript -Folder $LogFolder -RetentionDays $LogRetentionDays
+}
+
+# Writes the -ResultPath report and the event log summary, once. Outcome: Succeeded,
+# Failed, NotApplied (with the reason in Message) or NoConfiguration.
+function Save-WinDSCRunRecord {
+    param (
+        [string]$Outcome,
+        [string]$Message
+    )
+
+    if ($script:runRecorded) { return }
+    $script:runRecorded = $true
+
+    $results = $WinDSCRunResults.ToArray()
+    $hide = @($tokenValues)
+    $Message = Hide-WinDSCTokenValue -Text $Message -Values $hide
+    $changed = @($results | Where-Object { $_.Status -eq 'Changed' }).Count
+
+    if ($ResultPath) {
+        try {
+            $report = [pscustomobject]@{
+                Machine           = $currentMachine
+                ConfigurationPath = $ConfigurationPath
+                Started           = $runStarted.ToString('o')
+                Finished          = (Get-Date).ToString('o')
+                WhatIf            = [bool]$WhatIfPreference
+                Outcome           = $Outcome
+                Message           = $Message
+                ConfigurationFound = $matchFound
+                Changed           = $changed
+                Unchanged         = @($results | Where-Object { $_.Status -eq 'Unchanged' }).Count
+                Failed            = @($results | Where-Object { $_.Status -eq 'Failed' }).Count
+                RestartNeeded     = @($results | Where-Object { $_.RestartNeeded }).Count -gt 0
+                PendingRestartBefore = $pendingRestart
+                TranscriptPath    = $transcriptPath
+                Results           = @($results | ForEach-Object {
+                    [pscustomobject]@{
+                        Resource = $_.Resource
+                        Name     = Hide-WinDSCTokenValue -Text $_.Name -Values $hide
+                        Status   = $_.Status
+                        Changes  = @($_.Changes | ForEach-Object { Hide-WinDSCTokenValue -Text $_ -Values $hide })
+                        Errors   = @($_.Errors | ForEach-Object { Hide-WinDSCTokenValue -Text $_ -Values $hide })
+                        RestartNeeded = [bool]$_.RestartNeeded
+                    }
+                })
+            }
+            # -WhatIf:$false: the report is written under -WhatIf too; it is the point of a plan run.
+            $report | ConvertTo-Json -Depth 5 | Set-Content -Path $ResultPath -Encoding UTF8 -WhatIf:$false
+            Write-Host "Results written to $ResultPath"
+        } catch {
+            Write-Warning "Could not write the results to ${ResultPath}: $_"
+        }
+    }
+
+    if (-not $NoEventLog) {
+        $runEvent = Get-WinDSCRunEvent -Outcome $Outcome -WhatIfRun:$WhatIfPreference -Changed $changed
+        $summary = Format-WinDSCRunSummary -Outcome $Outcome -Message $Message -Results $results -WhatIfRun:$WhatIfPreference `
+            -ConfigurationPath $ConfigurationPath -TranscriptPath $transcriptPath
+        [void](Write-WinDSCRunEvent -EventId $runEvent.EventId -EntryType $runEvent.EntryType -Message (Hide-WinDSCTokenValue -Text $summary -Values $hide))
+    }
+}
+
+# Ends the run: records it (if not done yet), stops the log and exits.
+function Exit-WinDSCRun {
+    param (
+        [int]$ExitCode,
+        [string]$Outcome,
+        [string]$Message
+    )
+
+    Save-WinDSCRunRecord -Outcome $Outcome -Message $Message
+    if ($transcriptPath) {
+        Write-Host "Log: $transcriptPath"
+        Stop-WinDSCTranscript -Path $transcriptPath -HideValues @($tokenValues)
+    }
+    exit $ExitCode
+}
+
+# An error nothing else caught still ends the run with its log, report and event.
+trap {
+    Write-Host "Stopped by an unexpected error: $_" -ForegroundColor Red
+    Exit-WinDSCRun -ExitCode 1 -Outcome 'Failed' -Message "Stopped by an unexpected error: $_"
+}
+
 # Validate Configuration File
 if (-not (Test-Path $ConfigurationPath)) {
-    Write-Error "Configuration file not found at: $ConfigurationPath"
+    Write-Error "Configuration file not found at: $ConfigurationPath" -ErrorAction Continue
     Show-Usage
-    exit 1
+    Exit-WinDSCRun -ExitCode 1 -Outcome 'NotApplied' -Message "Configuration file not found: $ConfigurationPath"
 }
 
 try {
@@ -158,16 +295,9 @@ try {
     $jsonContent = Get-Content -Path $ConfigurationPath -Raw -Encoding UTF8
     $configData = $jsonContent | ConvertFrom-Json
 } catch {
-    Write-Error "Failed to parse JSON configuration file: $_"
-    exit 1
+    Write-Error "Failed to parse JSON configuration file: $_" -ErrorAction Continue
+    Exit-WinDSCRun -ExitCode 1 -Outcome 'NotApplied' -Message "The configuration is not valid JSON: $_"
 }
-
-. (Join-Path $PSScriptRoot 'WinDSC.Common.ps1')
-. (Join-Path $PSScriptRoot 'WinDSC.Validation.ps1')
-
-# Every Ensure script adds its results to this list (see WinDSC.Common.ps1).
-$WinDSCRunResults = New-Object System.Collections.Generic.List[object]
-$runStarted = Get-Date
 
 # Runs one Ensure script from this script's folder, so the working directory does not
 # matter. An error that stops the script is recorded as a failure of that step and the
@@ -190,7 +320,6 @@ function Invoke-WinDSCStep {
     }
 }
 
-$currentMachine = $env:COMPUTERNAME
 Write-Host "Running configuration for machine: $currentMachine" -ForegroundColor Cyan
 
 # Replace #{Name}# tokens, in memory, in the blocks for this machine only: tokens in
@@ -199,13 +328,13 @@ Write-Host "Running configuration for machine: $currentMachine" -ForegroundColor
 $missingTokens = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($configBlock in @($configData)) {
     if ($configBlock.TargetMachineNames -contains $currentMachine) {
-        [void](Resolve-WinDSCToken -Value $configBlock -Missing $missingTokens)
+        [void](Resolve-WinDSCToken -Value $configBlock -Missing $missingTokens -Resolved $tokenValues)
     }
 }
 if ($missingTokens.Count -gt 0) {
     $names = @($missingTokens | Sort-Object)
     Write-Error ("{0} token(s) in {1} have no value, so nothing was applied: {2}. Set an environment variable of that name (in Azure DevOps, map secret variables in the step's env: block), or add a SecretManagement secret." -f $names.Count, $ConfigurationPath, ($names -join ', ')) -ErrorAction Continue
-    exit 1
+    Exit-WinDSCRun -ExitCode 1 -Outcome 'NotApplied' -Message ("{0} token(s) have no value: {1}" -f $names.Count, ($names -join ', '))
 }
 
 # Validate this machine's blocks before changing anything.
@@ -223,7 +352,7 @@ if ($SkipValidation) {
             Write-Host ("  {0}: {1}" -f $issue.Path, $issue.Message) -ForegroundColor Red
         }
         Write-Error ("The configuration for {0} in {1} has {2} error(s), listed above, so nothing was applied." -f $currentMachine, $ConfigurationPath, $validationErrors.Count) -ErrorAction Continue
-        exit 1
+        Exit-WinDSCRun -ExitCode 1 -Outcome 'NotApplied' -Message (@("The configuration has $($validationErrors.Count) error(s):") + @($validationErrors | ForEach-Object { '  {0}: {1}' -f $_.Path, $_.Message }) -join [Environment]::NewLine)
     }
 }
 if ($WhatIfPreference) {
@@ -243,8 +372,6 @@ if (-not (Get-Module -Name WebAdministration -ListAvailable)) {
 } else {
     Import-Module WebAdministration -ErrorAction SilentlyContinue
 }
-
-$matchFound = $false
 
 foreach ($configBlock in $configData) {
     if ($configBlock.TargetMachineNames -contains $currentMachine) {
@@ -364,43 +491,18 @@ if ($results.Count -gt 0) {
     }
 }
 
-if ($ResultPath) {
-    $report = [pscustomobject]@{
-        Machine           = $currentMachine
-        ConfigurationPath = $ConfigurationPath
-        Started           = $runStarted.ToString('o')
-        Finished          = (Get-Date).ToString('o')
-        WhatIf            = [bool]$WhatIfPreference
-        ConfigurationFound = $matchFound
-        Changed           = $changedCount
-        Unchanged         = $unchangedCount
-        Failed            = $failedCount
-        RestartNeeded     = @($results | Where-Object { $_.RestartNeeded }).Count -gt 0
-        PendingRestartBefore = $pendingRestart
-        Results           = @($results | ForEach-Object {
-            [pscustomobject]@{
-                Resource = $_.Resource
-                Name     = $_.Name
-                Status   = $_.Status
-                Changes  = @($_.Changes)
-                Errors   = @($_.Errors)
-                RestartNeeded = [bool]$_.RestartNeeded
-            }
-        })
-    }
-    # -WhatIf:$false: the report is written under -WhatIf too; it is the point of a plan run.
-    $report | ConvertTo-Json -Depth 5 | Set-Content -Path $ResultPath -Encoding UTF8 -WhatIf:$false
-    Write-Host "Results written to $ResultPath"
-}
+$outcome = if (-not $matchFound) { 'NoConfiguration' } elseif ($failedCount -gt 0) { 'Failed' } else { 'Succeeded' }
+# The report and the event first: with -AllowReboot the server may restart soon after.
+Save-WinDSCRunRecord -Outcome $outcome
 
-# Report a needed restart, and restart with -AllowReboot (after the report is written).
+# Report a needed restart, and restart with -AllowReboot.
 [void](Invoke-WinDSCRestartPolicy -Results $results -AllowReboot:$AllowReboot -DelaySeconds $RebootDelaySeconds)
 
 if (-not $matchFound) {
     Write-Warning "No configuration found for machine: $currentMachine in $ConfigurationPath"
 } elseif ($failedCount -gt 0) {
     Write-Host "Configuration finished with $failedCount failed resource(s)." -ForegroundColor Red
-    exit 1
+    Exit-WinDSCRun -ExitCode 1 -Outcome $outcome
 } elseif ($WhatIfPreference) {
     if ($changedCount -gt 0 -and $env:TF_BUILD) {
         # In Azure DevOps, a plan run that finds differences (drift, on a scheduled run)
@@ -413,4 +515,4 @@ if (-not $matchFound) {
     Write-Host "Configuration applied successfully." -ForegroundColor Green
 }
 
-exit 0
+Exit-WinDSCRun -ExitCode 0 -Outcome $outcome

@@ -24,6 +24,8 @@ The changes from the code review, December 2026 (commits `d3b5fa2` to the presen
   - Certificates are downloaded with `DownloadSecureFile@1`, so each secure file must be authorised for the pipeline and listed in `certificateFiles`.
 - **Ignored properties are reported.** `EventId` and `Level` on event sources, `Type` and `AdministrativeShare` on shares, and `Bindings` on applications now produce validation warnings. Remove them.
 - **Some names and paths are refused.** IIS names containing `[` or `]`, relative folder paths, and deleting drive roots, system folders or the WinDSC folder are refused.
+- **Every run leaves a log file and an event on the server.** The orchestrator writes a transcript to `C:\ProgramData\WinDSC\Logs` (deleted after 30 days) and a summary event to the Application log, source `WinDSC`, which it creates on the first run. Turn them off with `-NoTranscript` and `-NoEventLog`.
+- **The `-ResultPath` report** is written also when nothing was applied, has new fields `Outcome`, `Message` and `TranscriptPath`, and shows the values of `#{Name}#` tokens as `***`.
 
 ### Added
 
@@ -46,6 +48,11 @@ The changes from the code review, December 2026 (commits `d3b5fa2` to the presen
   - the parameters `whatIf`, `allowReboot`, `certificateFiles`, `configurationFile` and `maxParallel`;
   - the nightly drift check (I8, I9).
 - A Pester test suite and PSScriptAnalyzer rules; `tests\Invoke-Tests.ps1` runs them (I8).
+- Run records on each server (I11):
+  - a log file per run, in a folder only administrators can read, with `-LogFolder` and `-LogRetentionDays`;
+  - a summary event: 1000 applied, 1001 drift found by a WhatIf run, 1002 a resource failed, 1003 nothing applied, 1004 no configuration for the server;
+  - in the pipeline, each server's report in the run's artifact `WinDSC reports`.
+- An unexpected error now ends the run with its report, event and log, and exit code 1.
 - The hosts file is backed up to `hosts.windsc.bak`, and a root `web.config` to `web.config.windsc.bak`, before they are changed.
 - Server-wide settings are also written to the 32-bit root `web.config` (B22).
 
@@ -66,6 +73,7 @@ The changes from the code review, December 2026 (commits `d3b5fa2` to the presen
 
 - Passwords are no longer written to logs (V1) or passed on the command line (V2). Resolved configurations are not left on servers (V3), and the sample has no literal password (V4).
 - Secure files are downloaded with their pipeline authorisation enforced (V6).
+- Token values are shown as `***` in the server's log file, its events and the report (I11).
 - Share defaults (V7), protected folders (V8), export redaction (V10), host-name checks (V11) and feature-file removal (V12): see *Upgrading* above.
 
 ## Before the review (February to July 2026, up to `46752c3`)

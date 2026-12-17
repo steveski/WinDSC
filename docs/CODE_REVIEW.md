@@ -157,6 +157,8 @@ Collect `RestartNeeded` from feature changes, report it, and optionally reboot (
 Allow matching by wildcard or regex (`WEB*`), by ADO environment tag, or by a `Roles` property with a separate `Machines → Roles` map. Lists of individual names grow hard to maintain once you have more than a few servers.
 
 ### I11. Observability
+✅ **Done.** Each run writes a transcript to `C:\ProgramData\WinDSC\Logs` (a new folder readable only by SYSTEM, Administrators and the running account; logs deleted after `-LogRetentionDays`, default 30) and a summary event to the Application log, source `WinDSC`, IDs 1000–1004 by outcome. The `-ResultPath` report is written on every exit, including the early ones, with `Outcome` and `Message`. The pipeline attaches each server's report to the artifact `WinDSC reports`. Token values are replaced by `***` in all three. All exits go through one function, and a `trap` routes unexpected errors through it as well.
+
 Use `Start-Transcript` to a fixed folder (`C:\ProgramData\WinDSC\Logs`), write a summary event to the Windows Event Log (the event log support already exists), and optionally write a JSON run report as a pipeline artifact. *The JSON report exists now (`-ResultPath`, I1); publishing it as an artifact, the transcript and the event-log entry are still to do.*
 
 ### I12. Documentation and repository hygiene
@@ -180,4 +182,5 @@ Correct the script name in `Readme.md` and point it to `docs/USER_GUIDE.md`. Add
 10. ~~**B22, B24, I7**~~ — done.
 11. ~~**I6**~~ — done (with B32, B33).
 12. ~~**I9**~~ — done.
-13. ~~**Low findings, I12**~~ — done, except a LICENSE and version tags. Next: I11 (logging), then I10 (machine targeting) and the integration tests of I8.
+13. ~~**Low findings, I12**~~ — done, except a LICENSE and version tags.
+14. ~~**I11**~~ — done. Next: I10 (machine targeting), then the integration tests of I8.

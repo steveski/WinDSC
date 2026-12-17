@@ -398,3 +398,166 @@ Describe 'Get-WinDSCOtherRootWebConfigPath (review B22)' {
         Get-WinDSCOtherRootWebConfigPath | Should -BeNullOrEmpty
     }
 }
+
+Describe 'run log helpers (review I11)' {
+
+    Context 'Hide-WinDSCTokenValue' {
+
+        It 'replaces token values with ***, longest first' {
+            Hide-WinDSCTokenValue -Text 'key=s3cret-long; other=s3cret' -Values @('s3cret', 's3cret-long') |
+                Should -Be 'key=***; other=***'
+        }
+
+        It 'leaves values shorter than 4 characters, and text without values' {
+            Hide-WinDSCTokenValue -Text 'port 80 is true' -Values @('80', 'true') | Should -Be 'port 80 is ***'
+            Hide-WinDSCTokenValue -Text 'nothing' -Values @() | Should -Be 'nothing'
+            Hide-WinDSCTokenValue -Text '' -Values @('abcd') | Should -BeNullOrEmpty
+        }
+
+        It 'Resolve-WinDSCToken collects the values it used' {
+            $env:WinDscTestTokHide = 'p@ss-word'
+            try {
+                $resolved = New-Object 'System.Collections.Generic.HashSet[string]'
+                $config = [pscustomobject]@{ A = @([pscustomobject]@{ B = 'x #{WinDscTestTokHide}# y' }) }
+                [void](Resolve-WinDSCToken -Value $config -Missing (New-MissingSet) -Resolved $resolved)
+                @($resolved) | Should -Be @('p@ss-word')
+            } finally {
+                Remove-Item Env:\WinDscTestTokHide -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    Context 'Start-WinDSCTranscript and Stop-WinDSCTranscript' {
+
+        BeforeEach {
+            Mock Start-Transcript {}
+            Mock Stop-Transcript {}
+            $folder = Join-Path $TestDrive ('logs' + [guid]::NewGuid().ToString('N'))
+        }
+
+        It 'creates the folder readable only by SYSTEM, Administrators and the current account' {
+            $path = Start-WinDSCTranscript -Folder $folder
+            $path | Should -BeLike (Join-Path $folder 'WinDSC-*.log')
+            Should -Invoke Start-Transcript -Times 1 -ParameterFilter { $LiteralPath -eq $path }
+
+            $acl = Get-Acl -LiteralPath $folder
+            $acl.AreAccessRulesProtected | Should -BeTrue
+            $sids = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique)
+            $expected = @('S-1-5-18', 'S-1-5-32-544', [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value) | Sort-Object -Unique
+            $sids | Should -Be $expected
+        }
+
+        It 'leaves the permissions of an existing folder alone' {
+            New-Item -ItemType Directory -Path $folder | Out-Null
+            $before = (Get-Acl -LiteralPath $folder).Sddl
+            [void](Start-WinDSCTranscript -Folder $folder)
+            (Get-Acl -LiteralPath $folder).Sddl | Should -Be $before
+        }
+
+        It 'deletes WinDSC logs older than the retention, and nothing else' {
+            New-Item -ItemType Directory -Path $folder | Out-Null
+            foreach ($name in 'WinDSC-old.log', 'WinDSC-new.log', 'other-old.log') {
+                Set-Content -LiteralPath (Join-Path $folder $name) -Value 'x'
+            }
+            foreach ($name in 'WinDSC-old.log', 'other-old.log') {
+                (Get-Item -LiteralPath (Join-Path $folder $name)).LastWriteTime = (Get-Date).AddDays(-40)
+            }
+
+            [void](Start-WinDSCTranscript -Folder $folder -RetentionDays 30)
+            Test-Path -LiteralPath (Join-Path $folder 'WinDSC-old.log') | Should -BeFalse
+            Test-Path -LiteralPath (Join-Path $folder 'WinDSC-new.log') | Should -BeTrue
+            Test-Path -LiteralPath (Join-Path $folder 'other-old.log') | Should -BeTrue
+        }
+
+        It 'keeps every log with a retention of 0' {
+            New-Item -ItemType Directory -Path $folder | Out-Null
+            $old = Join-Path $folder 'WinDSC-old.log'
+            Set-Content -LiteralPath $old -Value 'x'
+            (Get-Item -LiteralPath $old).LastWriteTime = (Get-Date).AddDays(-4000)
+            [void](Start-WinDSCTranscript -Folder $folder -RetentionDays 0)
+            Test-Path -LiteralPath $old | Should -BeTrue
+        }
+
+        It 'warns and returns nothing when the transcript cannot start' {
+            Mock Start-Transcript { throw 'busy' }
+            $path = Start-WinDSCTranscript -Folder $folder -WarningVariable warnings -WarningAction SilentlyContinue
+            $path | Should -BeNullOrEmpty
+            $warnings | Should -Match 'carries on without it'
+        }
+
+        It 'hides token values in the log when it stops' {
+            New-Item -ItemType Directory -Path $folder | Out-Null
+            $log = Join-Path $folder 'WinDSC-x.log'
+            Set-Content -LiteralPath $log -Value 'password is hunter22, again hunter22' -Encoding UTF8
+            Stop-WinDSCTranscript -Path $log -HideValues @('hunter22')
+            Should -Invoke Stop-Transcript -Times 1
+            (Get-Content -LiteralPath $log -Raw) | Should -Match 'password is \*\*\*, again \*\*\*'
+        }
+    }
+
+    Context 'run summary event' {
+
+        It 'chooses the event ID and type from the outcome' {
+            (Get-WinDSCRunEvent -Outcome Succeeded).EventId | Should -Be 1000
+            (Get-WinDSCRunEvent -Outcome Succeeded -WhatIfRun).EventId | Should -Be 1000
+            $drift = Get-WinDSCRunEvent -Outcome Succeeded -WhatIfRun -Changed 2
+            $drift.EventId | Should -Be 1001
+            $drift.EntryType | Should -Be 'Warning'
+            (Get-WinDSCRunEvent -Outcome Succeeded -Changed 2).EventId | Should -Be 1000
+            (Get-WinDSCRunEvent -Outcome Failed).EntryType | Should -Be 'Error'
+            (Get-WinDSCRunEvent -Outcome Failed).EventId | Should -Be 1002
+            (Get-WinDSCRunEvent -Outcome NotApplied).EventId | Should -Be 1003
+            (Get-WinDSCRunEvent -Outcome NoConfiguration).EventId | Should -Be 1004
+        }
+
+        It 'summarises the run, listing only what changed or failed' {
+            $ok = New-WinDSCResult -Resource Directory -Name 'C:\ok'
+            $changed = New-WinDSCResult -Resource AppPool -Name 'Pool1'
+            Add-WinDSCChange -Result $changed -Description 'Set startMode'
+            $failed = New-WinDSCResult -Resource Website -Name 'Site1'
+            Add-WinDSCFailure -Result $failed -Message 'binding broken' -WarningAction SilentlyContinue
+
+            $text = Format-WinDSCRunSummary -Outcome Failed -Results @($ok, $changed, $failed) -ConfigurationPath 'C:\c.json' -TranscriptPath 'C:\l.log'
+            $text | Should -Match 'finished with failed resources'
+            $text | Should -Match '1 changed, 1 unchanged, 1 failed'
+            $text | Should -Match "AppPool 'Pool1': Changed"
+            $text | Should -Match 'change: Set startMode'
+            $text | Should -Match 'error:  binding broken'
+            $text | Should -Not -Match 'C:\\ok'
+            $text | Should -Match 'Log: C:\\l\.log'
+        }
+
+        It 'gives the reason when nothing was applied, and says when a WhatIf run found differences' {
+            Format-WinDSCRunSummary -Outcome NotApplied -Message '1 token(s) have no value: X' | Should -Match '(?s)applied nothing.*1 token'
+            $changed = New-WinDSCResult -Resource AppPool -Name 'Pool1'
+            Add-WinDSCChange -Result $changed -Description 'Set startMode'
+            Format-WinDSCRunSummary -Outcome Succeeded -WhatIfRun -Results @($changed) | Should -Match '(?s)WhatIf run .* found differences.*1 would change'
+        }
+
+        It 'writes the event, creating the source when it is missing' {
+            $script:writes = 0
+            Mock Write-EventLog { $script:writes++; if ($script:writes -eq 1) { throw 'source not found' } }
+            Mock New-EventLog {}
+
+            Write-WinDSCRunEvent -EventId 1002 -EntryType Error -Message 'm' | Should -BeTrue
+            Should -Invoke New-EventLog -Times 1 -ParameterFilter { $Source -eq 'WinDSC' -and $LogName -eq 'Application' }
+            Should -Invoke Write-EventLog -Times 2 -ParameterFilter { $EventId -eq 1002 -and $EntryType -eq 'Error' -and $Source -eq 'WinDSC' }
+        }
+
+        It 'does not create the source when it exists' {
+            Mock Write-EventLog {}
+            Mock New-EventLog {}
+            Write-WinDSCRunEvent -EventId 1000 -EntryType Information -Message 'm' | Should -BeTrue
+            Should -Invoke New-EventLog -Times 0
+        }
+
+        It 'warns and returns false when it cannot write, and cuts a long message short' {
+            Mock Write-EventLog { throw 'access denied' }
+            Mock New-EventLog { throw 'access denied' }
+            Write-WinDSCRunEvent -EventId 1000 -EntryType Information -Message ('x' * 40000) -WarningVariable warnings -WarningAction SilentlyContinue |
+                Should -BeFalse
+            $warnings | Should -Match 'New-EventLog -LogName Application -Source WinDSC'
+            Should -Invoke Write-EventLog -ParameterFilter { $Message.Length -lt 31839 }
+        }
+    }
+}

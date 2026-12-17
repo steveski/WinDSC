@@ -123,20 +123,23 @@ Despite the name, WinDSC does **not** use the PowerShell Desired State Configura
 
 ```
 Apply-DesiredStateConfiguration.ps1
+ ├─ Start the run's log file (C:\ProgramData\WinDSC\Logs)
  ├─ Load and parse the JSON file (stop on failure)
  ├─ Resolve #{Name}# tokens in this machine's blocks, in memory (stop if any has no value)
  ├─ Validate this machine's blocks (stop on any error; show warnings)
  ├─ Import WebAdministration
- └─ For EACH configuration block whose TargetMachineNames contains $env:COMPUTERNAME:
-      0.   TimeZone                    (inline)
-      0.5  EnabledFeatures / DisabledFeatures   → Ensure-Server-Features.ps1
-      0.75 IISServerAdvancedSettings   → Ensure-Website.ps1 (global mode)
-      1.   IISAppPools                 → Ensure-AppPool.ps1     (once per pool)
-      2.   Certificates                → Ensure-Certs.ps1
-      3.   Directories                 → Ensure-Directory.ps1   (once per directory)
-      4.   IISWebSites                 → Ensure-Website.ps1     (once per site)
-      5.   Hosts                       → Ensure-Hosts.ps1
-      6.   EventLogs                   → Ensure-EventLog.ps1
+ ├─ For EACH configuration block whose TargetMachineNames contains $env:COMPUTERNAME:
+ │    0.   TimeZone                    (inline)
+ │    0.5  EnabledFeatures / DisabledFeatures   → Ensure-Server-Features.ps1
+ │    0.75 IISServerAdvancedSettings   → Ensure-Website.ps1 (global mode)
+ │    1.   IISAppPools                 → Ensure-AppPool.ps1     (once per pool)
+ │    2.   Certificates                → Ensure-Certs.ps1
+ │    3.   Directories                 → Ensure-Directory.ps1   (once per directory)
+ │    4.   IISWebSites                 → Ensure-Website.ps1     (once per site)
+ │    5.   Hosts                       → Ensure-Hosts.ps1
+ │    6.   EventLogs                   → Ensure-EventLog.ps1
+ ├─ Summary; -ResultPath report; summary event in the Application log
+ └─ Restart, with -AllowReboot, when a change needs it; close the log
 ```
 
 Notes:
@@ -186,7 +189,14 @@ Website 'App1': Failed
 1 changed, 1 unchanged, 1 failed.
 ```
 
-Use `-ResultPath <file>` to also write the results as JSON, for example to keep them as a pipeline artifact or to collect drift reports from a scheduled run. The report includes `RestartNeeded` (see [4.5](#45-restarts)).
+Use `-ResultPath <file>` to also write the results as JSON, for example to keep them as a pipeline artifact or to collect drift reports from a scheduled run. The report is written on every run, also when nothing was applied. It includes:
+
+- `Outcome`: `Succeeded`, `Failed` (a resource failed), `NotApplied` (an unreadable or invalid configuration, or a token without a value) or `NoConfiguration` (no block targets this server);
+- `Message`: why nothing was applied, for `NotApplied`;
+- `RestartNeeded` (see [4.5](#45-restarts));
+- `TranscriptPath`: the run's log file on the server.
+
+Every run is also recorded on the server, in a log file and in the event log (see [12.1](#121-logging)).
 
 ### 4.3 WhatIf: see what would change
 
@@ -198,7 +208,7 @@ Use `-ResultPath <file>` to also write the results as JSON, for example to keep 
 
 - When a resource does not exist yet (a new folder, pool or site), its creation is listed with one extra line, *"Apply the configured … to the new …"*. Its individual settings cannot be compared before it exists.
 - Under `-WhatIf` the PFX files are still opened, to read their thumbprints and check the passwords, but nothing is imported.
-- The `-ResultPath` report is still written.
+- The `-ResultPath` report, the log file and the event are still written.
 - The time zone, features, ACLs, shares, hosts entries, event sources and certificates all honour `-WhatIf`.
 - Every token must still have a value: a `-WhatIf` run with a missing token stops before anything is compared.
 
@@ -766,8 +776,9 @@ Remove-Item Env:\TheApp_Dev
 | 1. Download artifact | The artifact of the same run (`buildType: current`), into `$(Pipeline.Workspace)/$(Build.DefinitionName)`. |
 | 2. Download secure files | One `DownloadSecureFile@1` task per file in the `certificateFiles` parameter. The task enforces the secure file's pipeline authorisation, saves the file in `$(Agent.TempDirectory)` and deletes it when the job ends. |
 | 3. Choose WhatIf | WhatIf when the `whatIf` parameter is ticked, and on scheduled runs unless the variable `WinDSCScheduledApply` is `true` (see [9.6](#96-scheduled-drift-check)). |
-| 4. Apply | Runs the orchestrator with `-CertificateFolder $(Agent.TempDirectory)`, and `-AllowReboot` when the `allowReboot` parameter is ticked. It resolves the tokens in memory. Token values, app pool passwords and certificate passwords come from pipeline variables, passed through the step's `env:` block, never on the command line. The step fails if a token has no value, the configuration is not valid, or any resource fails (exit code 1). A WhatIf run that finds differences ends *succeeded with issues*, with a warning naming the server. The log ends with the summary. |
-| 5. Clean up | Always deletes the downloaded `MachineConfiguration.json` (which holds no secrets), and a `Certificates\` folder if there is one. |
+| 4. Apply | Runs the orchestrator with `-CertificateFolder $(Agent.TempDirectory)`, `-ResultPath` in the same folder, and `-AllowReboot` when the `allowReboot` parameter is ticked. It resolves the tokens in memory. Token values, app pool passwords and certificate passwords come from pipeline variables, passed through the step's `env:` block, never on the command line. The step fails if a token has no value, the configuration is not valid, or any resource fails (exit code 1). A WhatIf run that finds differences ends *succeeded with issues*, with a warning naming the server. The log ends with the summary. |
+| 5. Attach the report | Always, also when the apply step failed: adds the server's `-ResultPath` report, `WinDSC-<server>.json`, to the run's artifact **`WinDSC reports`**, which holds one report per server. |
+| 6. Clean up | Always deletes the downloaded `MachineConfiguration.json` (which holds no secrets), and a `Certificates\` folder if there is one. |
 
 ### 9.2 Parameters
 
@@ -815,13 +826,15 @@ Queue the pipeline manually (`trigger: none`), choose `environment` and `serverG
 
 For a configuration change, consider queuing a run with **whatIf** ticked first, reviewing each server's summary, then queuing the real run.
 
+After a run, the **`WinDSC reports`** artifact (*the run's summary → Related → published*) holds each server's JSON report: its `Outcome`, and every resource that changed or failed. Each server also keeps its own log file and a summary event (see [12.1](#121-logging)).
+
 Servers are changed `maxParallel` at a time. A failing server fails the run. Azure DevOps does not say whether the remaining batches still deploy after a failure, so check this in a test environment before relying on it.
 
 ### 9.6 Scheduled drift check
 
 The pipeline runs every night at 02:00 UTC on `main` (`schedules:` at the top of the file), with the parameters' default values: the default `environment`, `serverGroup` and `configurationFile`.
 
-- By default the scheduled run is a **WhatIf** run: it changes nothing. A server that differs from the configuration, because someone changed it by hand for example, makes the run end *succeeded with issues*, with a warning naming the server. Each server's *Apply* log lists the differences.
+- By default the scheduled run is a **WhatIf** run: it changes nothing. A server that differs from the configuration, because someone changed it by hand for example, makes the run end *succeeded with issues*, with a warning naming the server. Each server's *Apply* log and its report in the `WinDSC reports` artifact list the differences. On the server, the run's event has ID **1001**, which a monitoring tool can alert on.
 - To **correct** drift instead, set the pipeline variable `WinDSCScheduledApply` to `true` (*Edit → Variables*). The scheduled run then applies the configuration, and restarts servers only if `allowReboot` defaults to `true`.
 - To check several environments, add a pipeline per environment that uses this file with other defaults, or change the defaults.
 - To change the time, edit the `cron` line. To turn the schedule off, delete the `schedules:` block. Schedules set in the pipeline's settings UI replace the ones in the file.
@@ -858,19 +871,18 @@ WinDSC is the **post-build configuration** layer. It assumes something else has 
 Any tool that can copy files and run an elevated command on the server can drive WinDSC, for example SCCM/MECM, Ansible (`win_shell`), PowerShell Remoting or a scheduled task. A minimal wrapper:
 
 ```powershell
-# Run elevated on the target, from the WinDSC folder
+# Run elevated on the target, from the WinDSC folder. The run writes its own log to
+# C:\ProgramData\WinDSC\Logs and a summary event to the Application log (see 12.1).
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
-Start-Transcript -Path "C:\ProgramData\WinDSC\Logs\$(Get-Date -f yyyyMMdd-HHmmss).log"
 try {
     # Tokens and passwords are read from SecretManagement (a vault registered for the
     # account this runs as, see 7.1), or from environment variables set here.
-    .\Apply-DesiredStateConfiguration.ps1 -ResultPath "C:\ProgramData\WinDSC\Logs\$(Get-Date -f yyyyMMdd-HHmmss).json"
+    .\Apply-DesiredStateConfiguration.ps1 -ResultPath "C:\ProgramData\WinDSC\last-run.json"
     if ($LASTEXITCODE -ne 0) { throw "WinDSC reported failed resources or missing tokens (exit code $LASTEXITCODE)." }
 }
 finally {
     Remove-Item .\Certificates -Recurse -Force -ErrorAction SilentlyContinue
-    Stop-Transcript
 }
 ```
 
@@ -933,7 +945,34 @@ Before committing the file:
 
 ### 12.1 Logging
 
-The scripts write to the console. Use `-Verbose` for per-resource detail, and `Start-Transcript` (or the pipeline log) to keep a record. Start with the **summary** at the end of the output and the exit code (see [4.2](#42-idempotency-results-and-exit-code)). Then check for:
+Every run of the orchestrator, with or without `-WhatIf`, leaves three records on the server:
+
+**A log file**, a transcript of everything the run showed, in `C:\ProgramData\WinDSC\Logs\WinDSC-<date>-<time>-<process>.log`. The run's last line names it.
+
+- The folder is created readable only by SYSTEM, Administrators and the account running WinDSC, because the log shows the configuration's details. A folder that already exists keeps its permissions.
+- Logs older than 30 days are deleted at the start of each run: `-LogRetentionDays <days>`, or `0` to keep them all.
+- `-LogFolder <folder>` writes them elsewhere. `-NoTranscript` writes none.
+- If the log cannot be written, the run warns and carries on.
+
+**A summary event** in the *Application* event log, source **`WinDSC`**. It lists the counts, every resource that changed or failed, and the log file.
+
+| Event ID | Type | When |
+|---|---|---|
+| 1000 | Information | The configuration was applied, or a WhatIf run found nothing to change. |
+| 1001 | Warning | A WhatIf run found differences (drift). |
+| 1002 | Error | One or more resources failed. |
+| 1003 | Error | Nothing was applied: the configuration could not be read or is not valid, or a token has no value. |
+| 1004 | Warning | No block of the configuration targets this server. |
+
+- The first run creates the source, which needs Administrator rights, as WinDSC does anyway. Without them the run warns and carries on; create the source once with `New-EventLog -LogName Application -Source WinDSC`.
+- `-NoEventLog` writes no event.
+- Read the last runs with `Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'WinDSC' } -MaxEvents 10 | Format-List TimeCreated, Id, Message`. Forward IDs 1001 to 1003 to your monitoring tool to be told about drift and failures.
+
+**The JSON report**, with `-ResultPath` (see [4.2](#42-idempotency-results-and-exit-code)). The pipeline attaches every server's report to the run (see [9.1](#91-what-the-pipeline-does)).
+
+The values of `#{Name}#` tokens are shown as `***` in all three, as Azure DevOps does in its own log. Values shorter than 4 characters are left as they are.
+
+Use `-Verbose` for per-resource detail. To find out what happened, start with the **summary** at the end of the output and the exit code (see [4.2](#42-idempotency-results-and-exit-code)). Then check for:
 
 - `WARNING:` lines. Each failure is shown as a warning when it happens, and again in the summary.
 - `token(s) … have no value, so nothing was applied`. Set the listed environment variables or secrets.
@@ -971,9 +1010,9 @@ The repository includes automated tests for the **scripts**, not for your config
 |---|---|
 | `WinDSC.Validation.Tests.ps1` | The schema and the validation rules: types, required and allowed values, unknown properties, protected folders, duplicates, bindings and pool references. The sample configuration has no issues. |
 | `ScriptAnalyzer.Tests.ps1` | Every script parses. The product scripts pass PSScriptAnalyzer with `PSScriptAnalyzerSettings.psd1`. The sample JSON is valid. |
-| `Apply-DesiredStateConfiguration.Tests.ps1` | The orchestrator end to end, on folders under the test folder: exit codes, summary, `-WhatIf`, `-ResultPath`, running from another folder, tokens resolved in memory and missing tokens, validation errors and warnings, `-SkipValidation`. The order of the resources. |
+| `Apply-DesiredStateConfiguration.Tests.ps1` | The orchestrator end to end, on folders under the test folder: exit codes, summary, `-WhatIf`, `-ResultPath` and its `Outcome`, the log file and its hidden token values, running from another folder, tokens resolved in memory and missing tokens, validation errors and warnings, `-SkipValidation`. The order of the resources. |
 | `WinDSC.Common.Tests.ps1` (restarts, root web.config) | The restart policy with the restart mocked (report, `-AllowReboot`, `-WhatIf`, pipeline variable), pending-restart detection, and writing settings to a copy of a root `web.config`. |
-| `WinDSC.Common.Tests.ps1` | Secret lookup (environment, SecretManagement), in-memory token resolution, hiding of password and key values. |
+| `WinDSC.Common.Tests.ps1` | Secret lookup (environment, SecretManagement), in-memory token resolution, hiding of password and key values. The run log: folder permissions, old logs deleted, token values hidden, the event ID for each outcome and the event source created when missing (the event log is mocked). |
 | `Convert-Tokens.Tests.ps1` | Token replacement, `-Values` priority, `-FailOnMissing`, JSON escaping, UTF-8 without BOM. |
 | `Ensure-Hosts.Tests.ps1` | Add, update, remove, idempotency and `-WhatIf`, run against a copy of a hosts file. |
 | `Ensure-Directory.Tests.ps1` | Folder create and remove (a drive root is refused), attributes, NTFS grant and revoke, inheritance on and off, `RemoveUnlistedPermissions`, unknown accounts, results and `-WhatIf`. Shares, with the SMB cmdlets mocked: explicit access on creation, `RemoveUnlistedAccess`. |
@@ -1010,6 +1049,7 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 - Names of app pools, sites, applications and virtual directories cannot contain `[` or `]`; validation refuses them.
 - Restarts are handled for Windows features only. The pipeline's restart happens after a fixed delay. It does not wait for the server to come back, so later steps or stages that need the server must wait for it themselves.
 - `-WhatIf` cannot show the individual settings of a resource that does not exist yet.
+- Every token value of 4 or more characters is shown as `***` in the log file, the event and the report, wherever it appears, including where it is not secret (a folder path from a token, for example).
 
 ---
 
@@ -1018,7 +1058,7 @@ These were found in a code review of commit `46752c3`. See `docs/CODE_REVIEW.md`
 - **Run with the least exposure you can:** the scripts need local Administrator rights. Restrict who can edit the configuration repository and who can queue the pipeline, because a configuration change is effectively administrator code execution on every target server.
 - **Secrets on disk:** tokens are resolved in memory, so the configuration file never holds secrets. The PFX files do: the pipeline's clean-up step deletes them. If you run WinDSC by other means, do the same (see the wrapper in [10.3](#103-alternative-without-azure-devops)). `Convert-Tokens.ps1` does write secrets into the file it resolves.
 - **Secrets on the command line:** pass passwords through environment variables or SecretManagement (`PasswordKey`), never as parameters. `-SvcAccountPwd` is deprecated.
-- **Secrets in logs:** passwords and the values of properties whose name ends in `password` or `key` (for example machine keys) are shown as `(hidden)`. Other token values, such as account names, are shown.
+- **Secrets in logs:** passwords and the values of properties whose name ends in `password` or `key` (for example machine keys) are shown as `(hidden)`. In the server's log file, the event and the JSON report, the value of every `#{Name}#` token is replaced by `***`; the pipeline log hides secret variables itself. On the console of a run outside a pipeline, token values other than passwords and keys are shown. While a run is in progress its log file holds them too, until the run ends; the log folder is readable only by SYSTEM, Administrators and the account running WinDSC. A run killed part-way leaves them in its log.
 - **Private keys** are not exportable unless a certificate sets `"Exportable": true`.
 - **Shares** are created with the configured access only, never `Everyone: Read`. Existing shares keep extra access unless `RemoveUnlistedAccess` is set.
 - **Folder permissions** are additive by default. For sensitive folders, set `InheritPermissions: false` and `RemoveUnlistedPermissions: true` so the configuration is the whole list of who has access.

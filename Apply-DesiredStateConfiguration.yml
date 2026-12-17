@@ -216,10 +216,12 @@ stages:
               workingDirectory: '$(workingDirectory)'
               # Exit code 1 (a token without a value, an invalid configuration, or any
               # resource failed) fails this step; the summary in the log lists every
-              # change and failure.
+              # change and failure. The server also keeps a log of each run in
+              # C:\ProgramData\WinDSC\Logs and a summary event in its Application log.
               arguments: >
                 -ConfigurationPath "$(workingDirectory)/MachineConfiguration.json"
                 -CertificateFolder "$(Agent.TempDirectory)"
+                -ResultPath "$(Agent.TempDirectory)/WinDSC-$(Agent.MachineName).json"
                 -AllowReboot:$${{ parameters.allowReboot }}
                 -WhatIf:$(WinDSCWhatIf)
             # The script resolves #{Name}# tokens in memory, from environment variables,
@@ -238,6 +240,22 @@ stages:
               SvcAccountPwd: $(SvcAccountPwd)
               # PasswordKey of each certificate.
               TheApp_Dev: $(TheApp_Dev)
+
+          # Each server's report (the -ResultPath JSON: what changed, what failed, and why
+          # nothing was applied) goes into one artifact of this run, "WinDSC reports"
+          # (review I11). Also when the apply step failed.
+          - task: PowerShell@2
+            displayName: 'Attach the run report'
+            condition: always()
+            inputs:
+              targetType: 'inline'
+              script: |
+                $report = Join-Path '$(Agent.TempDirectory)' 'WinDSC-$(Agent.MachineName).json'
+                if (Test-Path -LiteralPath $report) {
+                    Write-Host ('##vso[artifact.upload containerfolder=WinDSC-reports;artifactname=WinDSC reports]' + $report)
+                } else {
+                    Write-Host 'No report: the apply step did not run.'
+                }
 
           - task: PowerShell@2
             displayName: 'Clean up certificates and configuration'

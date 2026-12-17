@@ -218,7 +218,8 @@ function Get-WinDSCSecret {
 # Objects and arrays are changed in place; the (possibly new) value is returned, so a
 # caller passing a plain string must use the result. Each token's value comes from
 # Get-WinDSCSecret. A token with no value is left as it is and its name is added to
-# $Missing, so the caller can stop before anything is applied.
+# $Missing, so the caller can stop before anything is applied. With $Resolved, every
+# value used is added to it, so the run log can hide them (review I11).
 #
 # Because the values go into strings after the JSON has been parsed, a value can hold any
 # character, including the \ and " that broke the JSON when tokens were replaced in the
@@ -231,7 +232,10 @@ function Resolve-WinDSCToken {
 
         [Parameter(Mandatory = $true)]
         [AllowEmptyCollection()]
-        [System.Collections.Generic.HashSet[string]]$Missing
+        [System.Collections.Generic.HashSet[string]]$Missing,
+
+        [AllowEmptyCollection()]
+        [System.Collections.Generic.HashSet[string]]$Resolved
     )
 
     if ($Value -is [string]) {
@@ -243,6 +247,7 @@ function Resolve-WinDSCToken {
                 [void]$Missing.Add($tokenName)
                 return $match.Value
             }
+            if ($null -ne $Resolved) { [void]$Resolved.Add($tokenValue) }
             return $tokenValue
         }
         return [regex]::Replace($Value, '#\{(.*?)\}#', $evaluator)
@@ -250,14 +255,14 @@ function Resolve-WinDSCToken {
 
     if ($Value -is [array]) {
         for ($i = 0; $i -lt $Value.Count; $i++) {
-            $Value[$i] = Resolve-WinDSCToken -Value $Value[$i] -Missing $Missing
+            $Value[$i] = Resolve-WinDSCToken -Value $Value[$i] -Missing $Missing -Resolved $Resolved
         }
         return , $Value
     }
 
     if ($Value -is [System.Management.Automation.PSCustomObject]) {
         foreach ($property in $Value.PSObject.Properties) {
-            $property.Value = Resolve-WinDSCToken -Value $property.Value -Missing $Missing
+            $property.Value = Resolve-WinDSCToken -Value $property.Value -Missing $Missing -Resolved $Resolved
         }
     }
 
@@ -682,4 +687,238 @@ function Set-WinDSCRootWebConfig {
         }
     }
     foreach ($change in $changes) { Add-WinDSCChange -Result $Result -Description $change }
+}
+
+# --- Run log (review I11) -----------------------------------------------------------
+
+# Replaces every value in $Values found in $Text with ***, longest first, so that the
+# values of #{Name}# tokens (secrets, mostly) do not reach a log file, the event log or
+# the report. Azure DevOps hides secrets in its own log, but not in files on the server.
+# Values shorter than 4 characters are left: hiding every "80" or "true" would make the
+# log unreadable, and such a value is no secret.
+function Hide-WinDSCTokenValue {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$Text,
+
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [string[]]$Values
+    )
+
+    if (-not $Text -or -not $Values) { return $Text }
+    foreach ($value in @($Values | Where-Object { $_ -and $_.Length -ge 4 } | Sort-Object -Property Length -Descending)) {
+        $Text = $Text.Replace($value, '***')
+    }
+    $Text
+}
+
+# Starts a transcript of the run in $Folder, named WinDSC-<date>-<time>-<process>.log,
+# and deletes the folder's WinDSC-*.log files older than $RetentionDays (0 keeps them
+# all). A new folder is created readable only by SYSTEM, Administrators and the account
+# running WinDSC; an existing folder keeps its permissions. Runs under -WhatIf too: the
+# log is the record of the run. Returns the transcript's path, or $null (with a
+# warning) when it could not be started; the run carries on without it.
+function Start-WinDSCTranscript {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'The run log is written under -WhatIf too.')]
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Folder,
+
+        [ValidateRange(0, 3650)]
+        [int]$RetentionDays = 30
+    )
+
+    try {
+        if (-not (Test-Path -LiteralPath $Folder -PathType Container)) {
+            $security = New-Object System.Security.AccessControl.DirectorySecurity
+            $security.SetAccessRuleProtection($true, $false)
+            $sids = @('S-1-5-18', 'S-1-5-32-544', [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value) | Select-Object -Unique
+            foreach ($sid in $sids) {
+                $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                    (New-Object System.Security.Principal.SecurityIdentifier $sid), 'FullControl',
+                    'ContainerInherit, ObjectInherit', 'None', 'Allow')
+                $security.AddAccessRule($rule)
+            }
+            # Created with its permissions in one step, so it is never readable by others.
+            [void][System.IO.Directory]::CreateDirectory($Folder, $security)
+        }
+
+        if ($RetentionDays -gt 0) {
+            $cutoff = (Get-Date).AddDays(-$RetentionDays)
+            Get-ChildItem -LiteralPath $Folder -Filter 'WinDSC-*.log' -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTime -lt $cutoff } |
+                Remove-Item -Force -WhatIf:$false -ErrorAction SilentlyContinue
+        }
+
+        $path = Join-Path $Folder ('WinDSC-{0}-{1}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $PID)
+        [void](Start-Transcript -LiteralPath $path -WhatIf:$false -ErrorAction Stop)
+        return $path
+    } catch {
+        Write-Warning "Could not start the run log in ${Folder}: $($_.Exception.Message) The run carries on without it."
+        return $null
+    }
+}
+
+# Stops the transcript started by Start-WinDSCTranscript and replaces the values of
+# #{Name}# tokens in it with ***.
+function Stop-WinDSCTranscript {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '',
+        Justification = 'The run log is written under -WhatIf too.')]
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [string[]]$HideValues
+    )
+
+    try {
+        [void](Stop-Transcript -ErrorAction Stop)
+    } catch {
+        Write-Verbose "No transcript to stop: $($_.Exception.Message)"
+    }
+    if (-not $HideValues -or -not (Test-Path -LiteralPath $Path)) { return }
+    try {
+        $text = [System.IO.File]::ReadAllText($Path)
+        $hidden = Hide-WinDSCTokenValue -Text $text -Values $HideValues
+        if ($hidden -ne $text) {
+            [System.IO.File]::WriteAllText($Path, $hidden, (New-Object System.Text.UTF8Encoding $true))
+        }
+    } catch {
+        Write-Warning "Could not hide the token values in the run log ${Path}: $($_.Exception.Message) Delete it, or restrict who can read it."
+    }
+}
+
+# The event ID and type of the run summary written to the event log:
+#   1000 Information  the configuration was applied (or a WhatIf run found nothing to change)
+#   1001 Warning      a WhatIf run found differences (drift)
+#   1002 Error        one or more resources failed
+#   1003 Error        nothing was applied: unreadable configuration, a token without a
+#                     value, or a configuration that is not valid
+#   1004 Warning      no block of the configuration targets this server
+function Get-WinDSCRunEvent {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('Succeeded', 'Failed', 'NotApplied', 'NoConfiguration')]
+        [string]$Outcome,
+
+        [switch]$WhatIfRun,
+
+        [int]$Changed = 0
+    )
+
+    switch ($Outcome) {
+        'Failed'          { return [pscustomobject]@{ EventId = 1002; EntryType = 'Error' } }
+        'NotApplied'      { return [pscustomobject]@{ EventId = 1003; EntryType = 'Error' } }
+        'NoConfiguration' { return [pscustomobject]@{ EventId = 1004; EntryType = 'Warning' } }
+    }
+    if ($WhatIfRun -and $Changed -gt 0) { return [pscustomobject]@{ EventId = 1001; EntryType = 'Warning' } }
+    [pscustomobject]@{ EventId = 1000; EntryType = 'Information' }
+}
+
+# The text of the run summary event: the outcome, the counts, and every resource that
+# changed or failed, with its changes and errors.
+function Format-WinDSCRunSummary {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Outcome,
+
+        [AllowEmptyString()]
+        [string]$Message,
+
+        [AllowEmptyCollection()]
+        [object[]]$Results = @(),
+
+        [switch]$WhatIfRun,
+
+        [string]$ConfigurationPath,
+
+        [string]$TranscriptPath
+    )
+
+    $Results = @($Results | Where-Object { $_ })
+    $count = { param($status) @($Results | Where-Object { $_.Status -eq $status }).Count }
+    $changed = & $count 'Changed'
+    $headline = switch ($Outcome) {
+        'Failed'          { 'finished with failed resources' }
+        'NotApplied'      { 'applied nothing' }
+        'NoConfiguration' { 'found no configuration for this server' }
+        default {
+            if (-not $WhatIfRun) { 'applied the configuration' }
+            elseif ($changed -gt 0) { 'found differences from the configuration' }
+            else { 'found no differences from the configuration' }
+        }
+    }
+    $run = if ($WhatIfRun) { 'WhatIf run' } else { 'run' }
+    $verb = if ($WhatIfRun) { 'would change' } else { 'changed' }
+
+    $lines = @("WinDSC $run on $env:COMPUTERNAME $headline.")
+    if ($Message) { $lines += $Message }
+    if ($ConfigurationPath) { $lines += "Configuration: $ConfigurationPath" }
+    if ($Results.Count -gt 0) {
+        $lines += ('{0} {1}, {2} unchanged, {3} failed.' -f $changed, $verb, (& $count 'Unchanged'), (& $count 'Failed'))
+    }
+    foreach ($r in $Results | Where-Object { $_.Status -ne 'Unchanged' }) {
+        $lines += ''
+        $lines += ("{0} '{1}': {2}" -f $r.Resource, $r.Name, $r.Status)
+        foreach ($c in $r.Changes) { $lines += "    change: $c" }
+        foreach ($e in $r.Errors)  { $lines += "    error:  $e" }
+        if ($r.RestartNeeded) { $lines += '    restart needed to finish' }
+    }
+    if ($TranscriptPath) { $lines += ''; $lines += "Log: $TranscriptPath" }
+    $lines -join [Environment]::NewLine
+}
+
+# Writes the run summary to the event log, as source WinDSC in the Application log,
+# creating the source the first time (which needs Administrator rights). Returns $true
+# when written; otherwise warns, and the run carries on.
+function Write-WinDSCRunEvent {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory = $true)]
+        [int]$EventId,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('Information', 'Warning', 'Error')]
+        [string]$EntryType,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Message,
+
+        [string]$Source = 'WinDSC',
+
+        [string]$LogName = 'Application'
+    )
+
+    # An event message holds at most 31,839 characters.
+    if ($Message.Length -gt 30000) { $Message = $Message.Substring(0, 30000) + [Environment]::NewLine + '(cut short; see the log file)' }
+    $entry = @{ LogName = $LogName; Source = $Source; EventId = $EventId; EntryType = $EntryType; Message = $Message; ErrorAction = 'Stop' }
+    try {
+        Write-EventLog @entry
+        return $true
+    } catch {
+        $firstError = $_.Exception.Message
+    }
+    try {
+        # Most likely the source does not exist yet.
+        New-EventLog -LogName $LogName -Source $Source -ErrorAction Stop
+        Write-EventLog @entry
+        return $true
+    } catch {
+        Write-Warning "Could not write the run summary to the $LogName event log: $firstError Run as Administrator, or create the source once with: New-EventLog -LogName $LogName -Source $Source"
+        return $false
+    }
 }

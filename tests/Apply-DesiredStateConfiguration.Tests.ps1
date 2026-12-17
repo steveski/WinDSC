@@ -6,7 +6,8 @@ BeforeAll {
     $script = Join-Path (Split-Path $PSScriptRoot -Parent) 'Apply-DesiredStateConfiguration.ps1'
 
     # Runs the orchestrator for this machine with the given configuration blocks.
-    # Returns the exit code, the console output and the -ResultPath report.
+    # Returns the exit code, the console output and the -ResultPath report. Logs go to
+    # TestDrive\logs, and nothing is written to the event log.
     function Invoke-Orchestrator {
         param (
             [object[]]$Blocks,
@@ -26,7 +27,8 @@ BeforeAll {
         }
 
         $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script,
-                       '-ConfigurationPath', $configPath, '-ResultPath', $resultPath)
+                       '-ConfigurationPath', $configPath, '-ResultPath', $resultPath,
+                       '-LogFolder', (Join-Path $TestDrive 'logs'), '-NoEventLog')
         if ($WhatIf) { $arguments += '-WhatIf' }
         if ($ExtraArguments) { $arguments += $ExtraArguments }
 
@@ -235,6 +237,73 @@ Describe 'Apply-DesiredStateConfiguration.ps1' {
         $run.ExitCode | Should -Be 0
         $run.Output | Should -Match 'No configuration found'
         Test-Path -LiteralPath $dirA | Should -BeFalse
+        $run.Report.Outcome | Should -Be 'NoConfiguration'
+    }
+
+    Context 'run log and report (review I11)' {
+
+        AfterEach {
+            Remove-Item Env:\WinDscTestDirToken -ErrorAction SilentlyContinue
+        }
+
+        It 'writes a log of the run, named in the report' {
+            $run = Invoke-Orchestrator (New-Block @([pscustomobject]@{ Path = $dirA }))
+
+            $run.Report.Outcome | Should -Be 'Succeeded'
+            $run.Report.TranscriptPath | Should -BeLike (Join-Path $TestDrive 'logs\WinDSC-*.log')
+            $log = Get-Content -LiteralPath $run.Report.TranscriptPath -Raw
+            $log | Should -Match 'Summary'
+            $log | Should -Match 'Configuration applied successfully'
+            $run.Output | Should -Match ([regex]::Escape("Log: $($run.Report.TranscriptPath)"))
+        }
+
+        It 'shows token values as *** in the log and the report' {
+            $env:WinDscTestDirToken = $dirA
+            $run = Invoke-Orchestrator (New-Block @([pscustomobject]@{ Path = '#{WinDscTestDirToken}#' }))
+
+            $run.ExitCode | Should -Be 0
+            Test-Path -LiteralPath $dirA | Should -BeTrue
+            $run.Report.Results[0].Name | Should -Be '***'
+            $log = Get-Content -LiteralPath $run.Report.TranscriptPath -Raw
+            $log | Should -Not -Match ([regex]::Escape($dirA))
+            $log | Should -Match ([regex]::Escape("Directory '***': Changed"))
+        }
+
+        It 'writes the report and the log when nothing is applied, with the reason' {
+            $blocks = New-Block @([pscustomobject]@{ Path = $dirA; Permissions = @([pscustomobject]@{ AccountName = 'Users'; Access = 'Reed' }) })
+            $run = Invoke-Orchestrator $blocks
+
+            $run.ExitCode | Should -Be 1
+            $run.Report.Outcome | Should -Be 'NotApplied'
+            $run.Report.Message | Should -Match ([regex]::Escape("Directories[0].Permissions[0].Access: 'Reed' is not valid"))
+            Get-Content -LiteralPath $run.Report.TranscriptPath -Raw | Should -Match 'nothing was applied'
+
+            $run = Invoke-Orchestrator -RawJson '{ not json'
+            $run.ExitCode | Should -Be 1
+            $run.Report.Outcome | Should -Be 'NotApplied'
+            $run.Report.Message | Should -Match 'not valid JSON'
+        }
+
+        It 'reports Failed when a resource fails' {
+            $run = Invoke-Orchestrator (New-Block @([pscustomobject]@{ Path = "$($missingDrive):\WinDSC-test" }))
+            $run.ExitCode | Should -Be 1
+            $run.Report.Outcome | Should -Be 'Failed'
+        }
+
+        It 'writes the log under -WhatIf too' {
+            $run = Invoke-Orchestrator (New-Block @([pscustomobject]@{ Path = $dirA })) -WhatIf
+            Test-Path -LiteralPath $dirA | Should -BeFalse
+            Get-Content -LiteralPath $run.Report.TranscriptPath -Raw | Should -Match 'would change'
+        }
+
+        It 'with -NoTranscript writes no log' {
+            $countLogs = { @(Get-ChildItem -LiteralPath (Join-Path $TestDrive 'logs') -Filter 'WinDSC-*.log' -ErrorAction SilentlyContinue).Count }
+            $before = & $countLogs
+            $run = Invoke-Orchestrator (New-Block @([pscustomobject]@{ Path = $dirA })) -ExtraArguments '-NoTranscript'
+            $run.ExitCode | Should -Be 0
+            $run.Report.TranscriptPath | Should -BeNullOrEmpty
+            & $countLogs | Should -Be $before
+        }
     }
 }
 

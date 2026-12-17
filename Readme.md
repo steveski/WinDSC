@@ -39,6 +39,8 @@ Execute the generic orchestrator locally:
 .\Apply-DesiredStateConfiguration.ps1 -WhatIf
 ```
 
+Each run keeps a log in `C:\ProgramData\WinDSC\Logs` and writes a summary event to the Application event log (source `WinDSC`). See [Logging](docs/USER_GUIDE.md#121-logging) in the user guide.
+
 Or pass a specific JSON environment file:
 ```powershell
 .\Apply-DesiredStateConfiguration.ps1 -ConfigurationPath ".\Config\ProductionExtranet.json"
